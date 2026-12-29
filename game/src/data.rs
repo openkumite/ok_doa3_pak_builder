@@ -1,0 +1,215 @@
+//! The fight data of the pack (the converter's `fight.rs` tells the files' own form) and the motions.
+use anyhow::{Context, Result};
+use glam::{Quat, Vec2, Vec3};
+use kumite_sdk as sdk;
+use ok_doa3_converter::{
+    character::{self, NBONES, V3},
+    motion,
+};
+use serde::Deserialize;
+use std::{
+    cell::{OnceCell, RefCell},
+    collections::HashMap,
+    rc::Rc,
+};
+
+/// What an action is, by its state in the disc's list.
+pub mod state {
+    pub const THROW: u8 = 4;
+    pub const HOLD: u8 = 5;
+    pub const HELD: u8 = 6;
+    pub const GUARD: u8 = 7;
+    pub const TAUNT: u8 = 13;
+    pub const STOMP: u8 = 14;
+    pub const GRAB: u8 = 16;
+    pub fn strikes(s: u8) -> bool {
+        s == 2 || s == 3
+    }
+}
+/// No action, or a reaction that is none.
+pub const NONE: u16 = 0xffff;
+/// An attack's reactions: standing (then +1: from behind), guarded, counter hit; crouching the same; in the air.
+pub mod react {
+    pub const STAND: usize = 0;
+    pub const GUARD: usize = 2;
+    pub const COUNTER: usize = 3;
+    pub const CROUCH: usize = 5;
+    pub const AIR: usize = 10;
+}
+
+/// Motion, way to stand, state, attack.
+#[derive(Clone, Copy, Deserialize)]
+#[expect(dead_code, reason = "a place in the list")]
+pub struct Action(pub u16, u8, pub u8, pub u8);
+/// Motion, state, ticks (255: as long as the motion).
+#[derive(Clone, Copy, Deserialize)]
+pub struct Reaction(pub u16, pub u8, pub u8);
+#[derive(Deserialize)]
+pub struct Attack {
+    pub reactions: Vec<u16>,
+    /// Which kind of hold catches it; below 0 none.
+    pub hold: i16,
+    pub damage: u16,
+}
+#[derive(Deserialize)]
+pub struct Pair {
+    pub apart: f32,
+    pub damage: Vec<u16>,
+}
+#[derive(Deserialize)]
+pub struct Stomp {
+    pub damage: Vec<u16>,
+    pub victim: [u16; 2],
+}
+/// Of a motion: its hits (first frame, frame after the last, list of parts) and its sounds (frame, which).
+#[derive(Default, Deserialize)]
+pub struct Script(pub Vec<[u16; 3]>, pub Vec<[u16; 2]>);
+
+#[derive(Deserialize)]
+pub struct Common {
+    motions: String,
+    reactions: Vec<Reaction>,
+    moves: HashMap<u16, Script>,
+    #[serde(skip)]
+    own: OnceCell<Motions>,
+}
+
+#[derive(Deserialize)]
+pub struct Fighter {
+    pub name: String,
+    pub voice: String,
+    motions: String,
+    pub skeleton: [V3; NBONES],
+    pub costumes: Vec<String>,
+    pub actions: Vec<Action>,
+    pub sets: Vec<Vec<Vec<u8>>>,
+    pub attacks: Vec<Attack>,
+    pub throws: Vec<Pair>,
+    pub holds: Vec<Pair>,
+    pub stomps: Vec<Stomp>,
+    pub held: Vec<Vec<u16>>,
+    pub grabs: Vec<Vec<u16>>,
+    reactions: Vec<Reaction>,
+    /// Bones that hit, each with one of the spheres.
+    pub parts: Vec<Vec<(usize, usize)>>,
+    pub spheres: Vec<[f64; 4]>,
+    pub frames: Vec<[u16; 4]>,
+    moves: HashMap<u16, Script>,
+    #[serde(skip)]
+    pub common: Rc<Common>,
+    #[serde(skip)]
+    own: OnceCell<Motions>,
+}
+impl Default for Common {
+    fn default() -> Self {
+        Self { motions: String::new(), reactions: vec![], moves: HashMap::new(), own: OnceCell::new() }
+    }
+}
+
+/// A `.mot` file; its motions are read as they are asked for.
+struct Motions {
+    bytes: Vec<u8>,
+    table: Vec<(u32, usize)>,
+    read: RefCell<HashMap<u16, Option<Rc<motion::Motion>>>>,
+}
+impl Motions {
+    fn open(file: &str) -> Self {
+        let bytes = sdk::file(&format!("assets/{file}")).unwrap_or_default();
+        Self { table: motion::table(&bytes, false), bytes, read: Default::default() }
+    }
+    fn get(&self, n: u16) -> Option<Rc<motion::Motion>> {
+        let read = || {
+            let at = self.table.iter().find(|t| t.0 == u32::from(n))?.1;
+            motion::Motion::parse(&self.bytes, at).ok().map(Rc::new)
+        };
+        self.read.borrow_mut().entry(n).or_insert_with(read).clone()
+    }
+}
+
+/// A bone's turn and place.
+pub type Bones = [(Quat, Vec3); NBONES];
+
+/// From a fighter's own axes (x to the left, z ahead) to the ground's.
+pub fn ground(face: Vec2, x: f32, z: f32) -> Vec2 {
+    face * z + Vec2::new(face.y, -face.x) * x
+}
+
+impl Fighter {
+    fn file(&self, n: u16) -> &Motions {
+        if n < 0x2000 {
+            self.own.get_or_init(|| Motions::open(&self.motions))
+        } else {
+            self.common.own.get_or_init(|| Motions::open(&self.common.motions))
+        }
+    }
+    pub fn action(&self, n: u16) -> Action {
+        self.actions.get(usize::from(n)).copied().unwrap_or(Action(0, 0, 255, 255))
+    }
+    pub fn frames(&self, n: u16) -> [u16; 4] {
+        self.frames.get(usize::from(n)).copied().unwrap_or_default()
+    }
+    pub fn attack(&self, n: u16) -> Option<&Attack> {
+        self.attacks.get(usize::from(self.action(n).3))
+    }
+    pub fn script(&self, motion: u16) -> Option<&Script> {
+        if motion < 0x2000 { self.moves.get(&motion) } else { self.common.moves.get(&(motion & 0x3ff)) }
+    }
+    pub fn has(&self, motion: u16) -> bool {
+        self.file(motion).get(motion & 0x3ff).is_some()
+    }
+    pub fn length(&self, motion: u16) -> u16 {
+        self.file(motion).get(motion & 0x3ff).map_or(1, |m| m.frames.clamp(1, 60_000) as u16)
+    }
+    fn sample(&self, motion: u16, frame: u16) -> [f64; motion::NUM_TRACKS] {
+        let file = self.file(motion);
+        let Some(m) = file.get(motion & 0x3ff) else { return [0.; motion::NUM_TRACKS] };
+        m.sample(&file.bytes, usize::from(frame).min(m.frames.saturating_sub(1)))
+    }
+    /// Where the hips are in the motion's own space.
+    pub fn root(&self, motion: u16, frame: u16) -> Vec3 {
+        let s = self.sample(motion, frame);
+        Vec3::new(s[0] as f32, s[1] as f32, s[2] as f32)
+    }
+    /// The bones of a fighter of these sizes whose hips are above `pos`.
+    pub fn bones(&self, sizes: &[V3; NBONES], motion: u16, frame: u16, pos: Vec2, height: f32, face: Vec2) -> Bones {
+        let s = self.sample(motion, frame);
+        let pose = character::pose(sizes, &s);
+        let turn = Quat::from_rotation_y(face.x.atan2(face.y));
+        let at = |o: V3| Vec3::new((o[0] - s[0]) as f32, o[1] as f32, (o[2] - s[2]) as f32);
+        pose.world.map(|f| {
+            let f = f.unwrap_or(character::I3);
+            let q = f.quat().map(|v| v as f32);
+            let place = turn * at(f.o) + Vec3::new(pos.x, height, pos.y);
+            (turn * Quat::from_array(q).normalize(), place)
+        })
+    }
+    /// A reaction of an attack of anybody's, on this fighter.
+    pub fn reaction(&self, id: u16) -> Option<Reaction> {
+        let i = usize::from(id & 0x3fff);
+        match i {
+            _ if id >= 0xfff0 => None,
+            0..0x1e => self.reactions.get(i).copied(),
+            0x1e..0x2ab => self.common.reactions.get(i - 0x1e).copied(),
+            _ => self.reactions.get(i - 0x28d).copied(),
+        }
+    }
+    /// The plain throw's reach: the one that leads to the first row of throws.
+    pub fn grab(&self) -> Option<u16> {
+        self.actions.iter().position(|a| a.2 == state::GRAB && a.3 == 0).map(|n| n as u16)
+    }
+    /// The first action of state `s` that command set `set` can start.
+    pub fn first(&self, set: usize, s: u8) -> Option<u16> {
+        let acts = self.sets.get(set)?.iter().filter_map(|c| crate::commands::action(c));
+        acts.into_iter().find(|&a| self.action(a).2 == s)
+    }
+}
+
+/// Reads the manifest's list; every fighter gets the common data.
+pub fn link(all: &mut [Fighter], common: Common) -> Result<()> {
+    let common = Rc::new(common);
+    for f in all {
+        f.common = common.clone();
+        f.costumes.first().with_context(|| format!("{} has no costume", f.name))?;
+    }
+    Ok(())
+}
