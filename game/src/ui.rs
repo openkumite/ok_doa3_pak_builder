@@ -1,8 +1,11 @@
 //! The menus and the fight's bars, of the disc's own pictures at the places it has them: 720 x 480 on a 4:3 picture.
 use crate::{
     CHOICES, COLUMNS, Catalog, MENU, OPTIONS, Page, STAGES, Session,
+    camera::FOV,
     fight::{Fight, Mode, PAUSE, Phase},
+    online::{BATTLES, CODE, PLACES, ROWS, SERVER},
 };
+use glam::{Vec2, Vec3};
 use kumite_sdk::Draw;
 
 type Color = [u8; 4];
@@ -11,6 +14,8 @@ type Piece = [f32; 4];
 const WHITE: Color = [255; 4];
 const GREY: Color = [150, 150, 152, 255];
 const PANEL: Color = [44, 44, 47, 255];
+/// The four players' (`chr9`, `chr11`).
+const COLORS: [Color; 4] = [[90, 160, 255, 255], [255, 84, 84, 255], [70, 214, 130, 255], [250, 230, 70, 255]];
 /// The pictures of the pack that are used here; a texture's number is its place, from 1 on.
 pub const PICTURES: [&str; 76] = [
     "base5", "base6", "base7", "base8", "demo0", "demo1", "demo2", "demo9", "demo10", "cmn0", "cmn1", "cmn2", "cmn3",
@@ -23,6 +28,8 @@ pub const PICTURES: [&str; 76] = [
 ];
 /// The texture over a fight, made in `view::pictures`.
 pub const CORNERS: u32 = PICTURES.len() as u32 + 1;
+/// The face the disc does not have, made there too.
+pub const GENRA: u32 = CORNERS + 1;
 /// The menus' letters: sheet (`base7`, `base8`), place and width; 20 high.
 const LETTERS: [(char, u8, f32, f32, f32); 77] = [
     ('A', 0, 0., 1., 15.),
@@ -167,7 +174,7 @@ const STYLES: [Option<usize>; 18] = [
     None,
 ];
 /// Each fighter's face: its cell on the three sheets of 3 x 2, and where it begins in that.
-const FACES: [(usize, f32); 18] = [
+const FACES: [(usize, f32); 17] = [
     (0, 8.),
     (1, 13.),
     (2, 10.),
@@ -185,7 +192,6 @@ const FACES: [(usize, f32); 18] = [
     (12, 6.),
     (13, 10.),
     (14, 10.),
-    (17, 10.),
 ];
 /// The two boxes of the select screens.
 const BOXES: [[f32; 4]; 2] = [[47., 77., 304., 236.], [368., 77., 304., 236.]];
@@ -397,7 +403,9 @@ impl Screen<'_> {
     }
     fn select(&mut self, g: &Session, side: usize) {
         let ladder = g.mode().is_some_and(Mode::ladder);
-        let two = side == 1 || !ladder;
+        let two = side > 0 || !ladder;
+        // (the third and the fourth take the boxes of the first two)
+        let first = side & !1;
         self.panel([true, two]);
         self.head(g);
         self.title(g.page);
@@ -416,13 +424,18 @@ impl Screen<'_> {
                 self.profile(g);
                 continue;
             }
-            let com = g.mode() == Some(Mode::Watch) || (i == 1 && !(g.mode() == Some(Mode::Versus) && !g.com));
-            let row = if com { 48. } else { 12. * i as f32 };
+            let player = first + i;
+            let com = match g.mode() {
+                Some(Mode::Watch) => true,
+                Some(Mode::Versus) => g.com[player],
+                _ => player > 0,
+            };
+            let row = if com { 48. } else { 12. * player as f32 };
             self.put("chr9", [0., row, 82., row + 12.], [54., 584.][i], 78., WHITE);
-            if i > side {
+            if player > side {
                 continue;
             }
-            let who = g.picks[i];
+            let who = g.picks[player];
             let name = 14. * who.id as f32;
             self.put("chr5", [0., name, 125., name + 14.], r[0] + 167., 274., WHITE);
             self.bar([r[0] + 6., 293., 288., 1.], [200, 200, 204, 200]);
@@ -443,16 +456,22 @@ impl Screen<'_> {
             let (u, v) = (80. * (cell % 3) as f32 + left, 48. * (cell / 3 % 2) as f32);
             self.put(&format!("chr{}", cell / 6), [u, v, u + 60., v + 48.], x, y, WHITE);
         }
+        let [x, y] = Self::cell(FACES.len());
+        let at = self.rect([x, y, 60., 48.]);
+        self.out.push(Draw::Image { texture: GENRA, at, from: [0., 0., 1., 1.], tint: WHITE });
         // (the frames are around 60 x 48, their light over it)
         for i in (0..=side).rev() {
             let [x, y] = Self::cell(g.picks[i].id);
-            let u = 78. * i as f32;
-            self.put("chr11", [u, 0., u + 78., 66.], x - 9., y - 9., WHITE);
+            let (u, v) = (78. * (i % 3) as f32, 66. * (i / 3) as f32);
+            self.put("chr11", [u, v, u + 78., v + 66.], x - 9., y - 9., WHITE);
         }
-        self.info(if side == 1 && g.mode() == Some(Mode::Versus) {
-            "U I  Costume     J  Player-2 / COM"
-        } else {
-            "Please choose a character     U I  Costume"
+        let turn = if g.com[side] { 0 } else { side };
+        let own = format!("U I  Costume     J  Player-{} / COM", side + 1);
+        let other = format!("Player-{} chooses a character", turn + 1);
+        self.info(match g.online.seat {
+            Some(seat) if seat != turn => &other,
+            None if side > 0 && g.mode() == Some(Mode::Versus) => &own,
+            _ => "Please choose a character     U I  Costume",
         });
     }
     fn cell(i: usize) -> [f32; 2] {
@@ -508,6 +527,67 @@ impl Screen<'_> {
         }
         self.info(if parts > 1 { "Please select a stage     Up Down  Its parts" } else { "Please select a stage" });
     }
+    /// Versus: how many fight, and where.
+    fn party(&mut self, g: &Session) {
+        self.panel([false; 2]);
+        self.head(g);
+        self.chosen(g);
+        let o = &g.online;
+        if o.open {
+            self.text([360., 220.], 0.5, 1.2, WHITE, "WAITING FOR THE OTHERS");
+            let here = format!("{} of {} players are here", o.connected.max(1), o.people());
+            self.text([360., 260.], 0.5, 1., GREY, &here);
+            return self.info("Esc  Leaves the room");
+        }
+        let code: String = o.code.iter().map(|n| char::from(b'0' + n)).collect();
+        let people = o.people().to_string();
+        let rows = [
+            ("BATTLE", BATTLES[o.battle]),
+            ("PLAY ON", PLACES[o.place]),
+            ("PLAYERS", &people),
+            ("ROOM CODE", &code),
+            ("SERVER", &o.server),
+            ("START", ""),
+        ];
+        const _: () = assert!(ROWS == 6);
+        for (i, (name, value)) in rows.into_iter().enumerate() {
+            let y = 130. + 44. * i as f32;
+            let on = i == o.row;
+            let color = if on { WHITE } else { GREY };
+            if !o.uses(i) {
+                continue;
+            }
+            if on {
+                self.bar([90., y - 15., 540., 30.], [104, 146, 208, 90]);
+            }
+            self.text([110., y], 0., 1., color, name);
+            if i == CODE {
+                for (k, c) in value.chars().enumerate() {
+                    let color = if on && k == o.digit { [255, 196, 70, 255] } else { color };
+                    self.text([456. + 22. * k as f32, y], 0.5, 1., color, &c.to_string());
+                }
+                continue;
+            }
+            // (of a long address its end)
+            let skip = value.chars().count().saturating_sub(28);
+            let end: String = value.chars().skip(skip).chain((i == SERVER && o.editing).then_some('-')).collect();
+            self.text([500., y], 0.5, if i == SERVER { 0.8 } else { 1. }, color, &end);
+            if on && i < 3 {
+                self.put("stg9", [0., 0., 32., 24.], 390., y - 12., WHITE);
+                self.put("stg9", [32., 0., 64., 24.], 578., y - 12., WHITE);
+            }
+        }
+        self.info(match o.row {
+            _ if !o.note.is_empty() => &o.note,
+            0 => "One against one, two teams, or everybody against everybody",
+            1 => "Here, or with others over the net",
+            2 => "People in the room, the same for all. COM plays the rest",
+            CODE => "Left Right  Digit     U I  Changes it. The same for all",
+            SERVER if o.editing => "Type its address. Enter  Done",
+            SERVER => "A matchbox server that all reach. Enter  Changes it",
+            _ => "Enter  Goes on",
+        });
+    }
     fn options(&mut self, g: &Session) {
         self.panel([false; 2]);
         self.head(g);
@@ -537,12 +617,14 @@ impl Screen<'_> {
         // the bar in pieces: from its outer end inwards, on the left; the right one is its mirror
         const PIECES: [(Piece, f32, f32); 3] =
             [([0., 0., 128., 22.], 0., 0.), ([0., 26., 128., 48.], 128., 2.), ([0., 50., 26., 74.], 256., 2.)];
-        let flip = |x: f32, w: f32| if i == 0 { 48. + x } else { 672. - x - w };
+        // (the third and the fourth are below the first two)
+        let (right, down) = (i % 2 == 1, 46. * (i / 2) as f32);
+        let flip = |x: f32, w: f32| if right { 672. - x - w } else { 48. + x };
         let frame = |s: &mut Self, sheet: &str, k: u8| {
             for (p, x, y) in PIECES {
-                let from = if i == 0 { p } else { [p[2], p[1], p[0], p[3]] };
+                let from = if right { [p[2], p[1], p[0], p[3]] } else { p };
                 let w = p[2] - p[0];
-                s.image(sheet, from, [flip(x, w), 30. + y, w, p[3] - p[1]], [255, 255, 255, k]);
+                s.image(sheet, from, [flip(x, w), 30. + down + y, w, p[3] - p[1]], [255, 255, 255, k]);
             }
         };
         frame(self, "game3", 150);
@@ -560,7 +642,7 @@ impl Screen<'_> {
             let at = |k: f32| ends[0] + (ends[1] - ends[0]) * k / 10.;
             // (a little under the next one, for no line between them)
             let (a, b) = (at(k as f32), (at(k as f32 + 1.) + 1.5).min(ends[1]));
-            let down = |x: f32| 30. + 3. * x / 256.;
+            let down = |x: f32| 30. + down + 3. * x / 256.;
             // (its ends are slanted)
             let slant = |x: f32| 6. * ((x - 200.) / 70.).clamp(0., 1.) + 4. * ((40. - x) / 40.).clamp(0., 1.);
             let mut corners = vec![
@@ -569,7 +651,7 @@ impl Screen<'_> {
                 (b + slant(b), down(b) + 14.),
                 (a + slant(a), down(a) + 14.),
             ];
-            if i == 1 {
+            if right {
                 corners.reverse();
             }
             let t = (a / 270. * 255.) as i32;
@@ -581,18 +663,43 @@ impl Screen<'_> {
         let plate = format!("plate{}", f.players[i].fighter);
         // (they are all as wide as the picture, the letters at its left: the right one ends where they do)
         let wide = PLATES[f.players[i].fighter];
-        self.put(&plate, [0., 0., wide, 16.], if i == 0 { 58. } else { 662. - wide }, 51., [214, 214, 218, 255]);
-        for k in 0..f.rules.rounds {
+        let tint = if f.players.len() > 2 { COLORS[i] } else { [214, 214, 218, 255] };
+        self.put(&plate, [0., 0., wide, 16.], if right { 662. - wide } else { 58. }, 51. + down, tint);
+        // (a team's rounds are at its first)
+        let team = f.players[i].team;
+        for k in 0..if f.players[..i].iter().any(|p| p.team == team) { 0 } else { f.rules.rounds } {
             let x = 39. + 22. * f32::from(k);
-            let x = if i == 0 { 360. - x } else { 360. + x };
-            if f.wins[i] > k {
+            let x = if right { 360. + x } else { 360. - x };
+            if f.wins[team] > k {
                 self.out.push(Draw::Rect {
-                    at: self.rect([x - 5.5, 61., 11., 11.]),
+                    at: self.rect([x - 5.5, 61. + down, 11., 11.]),
                     round: 5.5 * self.scale[1],
                     color: [255, 196, 70, 255],
                 });
             }
-            self.put("game2", [26., 49., 43., 67.], x - 8.5, 57.5, WHITE);
+            self.put("game2", [26., 49., 43., 67.], x - 8.5, 57.5 + down, WHITE);
+        }
+    }
+    /// Among more than two: who is who, over their heads.
+    fn names(&mut self, f: &Fight) {
+        let c = &f.camera;
+        let ahead = (c.target - c.eye).normalize_or(Vec3::NEG_Z);
+        let right = ahead.cross(Vec3::Y).normalize_or(Vec3::X);
+        let up = right.cross(ahead);
+        // (the picture is `view`'s: a window narrower than 4:3 sees as much to the sides)
+        let wide = (720. + 2. * self.side) * self.scale[0];
+        let high = 480. * self.scale[1] + 2. * self.top;
+        let zoom = high * 0.5 / (FOV * 0.5 * (1.33 * high / wide).max(1.)).tan();
+        for (i, p) in f.players.iter().enumerate().filter(|p| p.1.hp > 0) {
+            let at = Vec3::new(p.pos.x, p.floor + p.height + 1.95, p.pos.y) - c.eye;
+            let far = at.dot(ahead);
+            if far > 0.5 {
+                let at = Vec2::new(at.dot(right), -at.dot(up)) * zoom / far + Vec2::new(wide, high) * 0.5;
+                let x = (at.x - self.left) / self.scale[0];
+                let y = (at.y - self.top) / self.scale[1];
+                let name = if f.com[i] { "COM".into() } else { format!("P{}", i + 1) };
+                self.text([x, y.max(130.)], 0.5, 0.8, COLORS[i], &name);
+            }
         }
     }
     fn clock(&mut self, f: &Fight) {
@@ -615,21 +722,17 @@ impl Screen<'_> {
         let Some(f) = &g.game else { return };
         let at = self.rect([-self.side, 0., 720. + 2. * self.side, 480.]);
         self.out.push(Draw::Image { texture: CORNERS, at, from: [0., 0., 1., 1.], tint: WHITE });
-        if f.dark() > 0. {
-            self.out.push(Draw::Rect {
-                at: [-9., -9., 9e3, 9e3],
-                round: 0.,
-                color: [0, 0, 0, (f.dark() * 255.) as u8],
-            });
-        }
         if f.mode == Mode::Demo {
             // the title goes over a fight that plays by itself
             return self.opening(g);
         }
         let posing = matches!(f.phase, Phase::Result(50..));
         if !posing {
-            for i in 0..2 {
+            for i in 0..f.players.len() {
                 self.life(f, i);
+            }
+            if f.players.len() > 2 {
+                self.names(f);
             }
             self.clock(f);
             self.said(f);
@@ -679,31 +782,36 @@ impl Screen<'_> {
         if f.paused {
             self.pause(f);
         }
+        if g.online.stalled > 30 {
+            self.text([360., 400.], 0.5, 1., WHITE, "WAITING FOR THE OTHERS");
+        }
     }
     /// The last hit's word and the combo, at the side of who did it.
     fn said(&mut self, f: &Fight) {
         for (i, p) in f.players.iter().enumerate() {
-            let x = |wide: f32| if i == 0 { 58. } else { 662. - wide };
+            let x = |wide: f32| if i % 2 == 0 { 58. } else { 662. - wide };
+            // (below the bars, one under the other)
+            let down = if f.players.len() > 2 { 46. + 54. * (i / 2) as f32 } else { 0. };
             if p.combo > 1 {
                 let n = usize::from(p.combo.min(99));
                 let mut at = x(146.);
                 for d in [n / 10, n % 10].into_iter().skip(usize::from(n < 10)) {
                     let (u, v) = (17. * (d % 7) as f32, if d < 7 { 0. } else { 21. });
-                    self.put("game9", [u, v, u + 17., v + 21.], at, 84., WHITE);
+                    self.put("game9", [u, v, u + 17., v + 21.], at, 84. + down, WHITE);
                     at += 17.;
                 }
-                self.put("game9", [51., 21., 82., 42.], at + 2., 84., WHITE);
-                self.put("game9", [0., 45., 80., 64.], at + 36., 87., WHITE);
+                self.put("game9", [51., 21., 82., 42.], at + 2., 84. + down, WHITE);
+                self.put("game9", [0., 45., 80., 64.], at + 36., 87. + down, WHITE);
             }
             let Some((word, _, _)) = f.word.filter(|w| w.2 == i) else { continue };
             match word {
-                "HOLD" => self.put("game12", [0., 49., 54., 64.], x(54.), 110., WHITE),
+                "HOLD" => self.put("game12", [0., 49., 54., 64.], x(54.), 110. + down, WHITE),
                 _ => {
                     // (HI is on the same line as COUNTER)
                     let from = if word == "COUNTER" { 20. } else { 0. };
                     let left = x(111. - from + 60.);
-                    self.put("game11", [from, 33., 111., 48.], left, 110., WHITE);
-                    self.put("game11", [39., 49., 96., 64.], left + 111. - from + 4., 110., WHITE);
+                    self.put("game11", [from, 33., 111., 48.], left, 110. + down, WHITE);
+                    self.put("game11", [39., 49., 96., 64.], left + 111. - from + 4., 110. + down, WHITE);
                 }
             }
         }
@@ -800,6 +908,7 @@ pub fn draw(data: &Catalog, g: &Session, [w, h]: [f32; 2]) -> Vec<Draw> {
         Page::Title => s.opening(g),
         Page::Menu => s.modes(g),
         Page::Options => s.options(g),
+        Page::Party => s.party(g),
         Page::Select(side) => s.select(g, side),
         Page::Stage => s.stage(g),
         Page::Gallery => s.gallery(g),

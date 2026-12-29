@@ -1,4 +1,4 @@
-//! One arena and up to two fighters, resident only while used. Fighters are skinned here, four bones a vertex, on the
+//! One arena and up to four fighters, resident only while used. Fighters are skinned here, four bones a vertex, on the
 //! bones the fight has.
 use crate::{
     Arena, Catalog, Page, Session,
@@ -25,12 +25,17 @@ const PER_SLOT: u32 = 4096;
 /// The clip with what is there for some of the time only.
 const GOING: &str = "coming and going";
 /// The effects' sheet and the mesh of what is drawn with it over the picture.
-const SHEET: u32 = 3 * PER_SLOT;
+const SHEET: u32 = SLOTS as u32 * PER_SLOT;
+/// The arena's, and one for each fighter.
+const SLOTS: usize = 5;
 const SHEET_SIZE: Vec2 = Vec2::new(512., 832.);
 /// So many vertices of an arena's things may move: the smallest go first.
 const MOST: usize = 16_000;
 /// Of the bones.
 const HEAD: usize = 1;
+/// Who leaves the portrait's box as they stand and sway: the part of that motion that stays in it.
+const CALM: [(&str, u16, u16); 4] =
+    [("Zack", 0, 58), ("Brad Wong", 281, 352), ("Jann Lee", 175, 235), ("Leifang", 258, 541)];
 /// Arenas with a polished floor, and how much it mirrors.
 const POLISHED: [(&str, f32); 9] = [
     ("cas", 0.3),
@@ -52,6 +57,8 @@ pub fn pictures(data: &mut Catalog) -> Result<()> {
         ensure!(sdk::texture(i as u32 + 1, [img.width(), img.height()], true, &img), "Cannot load {file}");
         data.sizes.push([img.width() as f32, img.height() as f32]);
     }
+    let last = data.fighters.last().and_then(|f| f.costumes.first()).context("no fighters")?;
+    ensure!(sdk::texture(crate::ui::GENRA, FACE.map(|n| n as u32), true, &face(last)?), "Cannot make a face");
     // darker corners, as a lens has them
     let corner = |i: i32| {
         let [x, y] = [i % 64, i / 64].map(|k| (k as f32 - 31.5) / 32.);
@@ -69,6 +76,69 @@ pub fn pictures(data: &mut Catalog) -> Result<()> {
     let none = vec![Vertex::default(); 8 * PUFFS];
     ensure!(scene::mesh(SHEET, SHEET, Surface::Translucent, true, &none, &indices), "Cannot load the effects");
     Ok(())
+}
+
+/// The size of a made face: twice a cell of the character select.
+const FACE: [usize; 2] = [120, 96];
+/// A picture of a fighter's face, from the model as it stands: the disc has only a question mark for Genra.
+fn face(file: &str) -> Result<Vec<u8>> {
+    let bytes = read(file)?;
+    let info = Info::read(&bytes)?;
+    let m = ModelData::from_glb(&bytes).map_err(|e| anyhow!("{file}: {e}"))?;
+    let head = m.nodes.iter().position(|n| n.name == BONE_NAMES[HEAD]).context("no head")?;
+    let head = model::rest_globals(&m.nodes)[head].w_axis.truncate() + Vec3::Y * 0.08;
+    let [w, h] = FACE.map(|n| n as f32);
+    // (seen from a little to the side; 0.22 m high)
+    let turn = Mat3::from_rotation_y(-0.35);
+    let mut far = vec![f32::MIN; FACE[0] * FACE[1]];
+    let mut out: Vec<u8> =
+        (0..far.len()).flat_map(|i| [0, 0, 0, 255].map(|c: u8| c.max((40 + i / FACE[0] / 2) as u8))).collect();
+    for p in m.prims.iter().filter(|p| info.shown(p.node as usize)) {
+        let Some(im) = p.texture.and_then(|t| m.images.get(t)) else { continue };
+        let ix = m.indices.get(p.first_index as usize..).and_then(|i| i.get(..p.count as usize)).context("bad part")?;
+        for t in ix.as_chunks::<3>().0 {
+            let v = t.map(|i| &m.vertices[i as usize]);
+            let at = v.map(|v| {
+                turn * (Vec3::from(v.pos) - head) * Vec3::new(1., -1., 1.) * (h / 0.22) + Vec3::new(w, h, 0.) * 0.5
+            });
+            let [a, b, c] = at.map(|p| p.truncate());
+            let area = (b - a).perp_dot(c - a);
+            let (low, high) = (a.min(b).min(c).max(Vec2::ZERO), a.max(b).max(c).min(Vec2::new(w, h)));
+            if area.abs() < 1e-6 || low.x >= high.x || low.y >= high.y {
+                continue;
+            }
+            for y in low.y as usize..(high.y.ceil() as usize).min(FACE[1]) {
+                for x in low.x as usize..(high.x.ceil() as usize).min(FACE[0]) {
+                    let q = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
+                    let k =
+                        [(b - q).perp_dot(c - q), (c - q).perp_dot(a - q), (a - q).perp_dot(b - q)].map(|k| k / area);
+                    let mix = |f: &dyn Fn(usize) -> f32| (0..3).map(|i| k[i] * f(i)).sum::<f32>();
+                    let (z, i) = (mix(&|i| at[i].z), y * FACE[0] + x);
+                    if k.iter().any(|k| *k < 0.) || z <= far[i] {
+                        continue;
+                    }
+                    let [u, n] = [0, 1].map(|c| mix(&|i| v[i].uv[c]).rem_euclid(1.));
+                    let [tx, ty] =
+                        [(u, im.width), (n, im.height)].map(|(u, n)| ((u * n as f32) as usize).min(n as usize - 1));
+                    let Some(rgba) =
+                        im.rgba.get(4 * (ty * im.width as usize + tx)..).and_then(|r| r.first_chunk::<4>())
+                    else {
+                        continue;
+                    };
+                    if rgba[3] < 128 {
+                        continue;
+                    }
+                    far[i] = z;
+                    let normal = turn * v.iter().zip(k).map(|(v, k)| Vec3::from(v.normal) * k).sum::<Vec3>();
+                    let light = 0.9 + 1.6 * normal.normalize_or_zero().dot(Vec3::new(0.4, 0.5, 0.77)).max(0.);
+                    for c in 0..3 {
+                        out[4 * i + c] = (f32::from(rgba[c]) * light).min(255.) as u8;
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 struct Part {
@@ -732,7 +802,7 @@ fn rim(s: &mut Scene) {
 
 #[derive(Default)]
 pub struct View {
-    slots: [Option<Model>; 3],
+    slots: [Option<Model>; SLOTS],
 }
 impl View {
     fn model(&mut self, slot: usize, file: &str, polish: Option<(f32, f32)>) -> Result<&mut Model> {
@@ -774,11 +844,14 @@ impl View {
             s.fov = FOV * (1.33 / aspect).max(1.);
             (s.eye, s.target) = ((f.camera.eye + jolt).into(), (f.camera.target + jolt).into());
             rim(&mut s);
-            for (i, p) in f.players.iter().enumerate() {
+            let (mut low, mut high) = (Vec3::MAX, Vec3::MIN);
+            for (i, p) in f.players.iter().enumerate().filter(|p| !p.1.gone) {
                 let bones = p.seen(&data.fighters);
                 self.model(i + 1, data.model(g.picks[i]), None)?.act(&mut s, &bones, p.floor)?;
-                points[i] = [p.pos.x, p.floor, p.pos.y];
+                let at = Vec3::new(p.pos.x, p.floor, p.pos.y);
+                (low, high) = (low.min(at), high.max(at));
             }
+            points = [low.into(), high.into()];
         } else if g.page == Page::Gallery {
             let f = &data.fighters[g.picks[0].id];
             let motion = data.fighters[g.picks[0].id].action(g.clip).0;
@@ -796,7 +869,8 @@ impl View {
             s.background = Some([0; 3]);
             (s.eye, s.target) = ([0., 0., FAR], [0.; 3]);
             s.fov = 2. * (HIGH / 2. / FAR * (1.333 / aspect).max(1.)).atan();
-            for i in 0..=side {
+            // (the third and the fourth take the boxes of the first two)
+            for i in side & !1..=side {
                 let file = data.model(g.picks[i]);
                 // while the cursor runs over the faces nobody is loaded
                 if (i == side && g.time <= crate::WAIT) && self.slots[i + 1].as_ref().is_none_or(|m| m.file != *file) {
@@ -804,27 +878,39 @@ impl View {
                 }
                 let f = &data.fighters[g.picks[i].id];
                 let motion = f.action(0).0;
-                let frame = (g.time % u32::from(f.length(motion))) as u16;
-                let turn = if i == 0 { 0.5 } else { -0.5f32 };
-                let mut bones = f.bones(&f.skeleton, motion, frame, Vec2::ZERO, 0., Vec2::new(turn.sin(), turn.cos()));
-                // the head as it stands first in the middle of the box, a little high
-                let first = f.bones(&f.skeleton, motion, 0, Vec2::ZERO, 0., Vec2::new(turn.sin(), turn.cos()));
-                let middle = [-0.2975, 0.296][i] * HIGH;
-                let by = Vec3::new(middle, 45. / 480. * HIGH, 0.) - first[HEAD].1 - Vec3::Y * 0.07;
+                let n = f.length(motion);
+                let calm = CALM.iter().find(|c| c.0 == f.name).filter(|c| c.2 < n);
+                let (from, n) = calm.map_or((0, n), |c| (c.1, c.2 - c.1));
+                let frame = if calm.is_some() {
+                    // (there and back)
+                    let t = g.time as f32 * 1.3 / f32::from(n);
+                    from + (f32::from(n) * (0.5 - 0.5 * t.cos())).round() as u16
+                } else {
+                    (g.time % u32::from(n)) as u16
+                };
+                let turn = if i % 2 == 0 { 0.5 } else { -0.5f32 };
+                let stand = |t| f.bones(&f.skeleton, motion, t, Vec2::ZERO, 0., Vec2::new(turn.sin(), turn.cos()));
+                let mut bones = stand(frame);
+                // the camera stands still: where the head is on average is the middle of the box, a little high
+                let head = (0..16).map(|k| stand(from + n * k / 16)[HEAD].1).sum::<Vec3>() / 16.;
+                let middle = [-0.2975, 0.296][i % 2] * HIGH;
+                let by = Vec3::new(middle, 45. / 480. * HIGH, 0.) - head - Vec3::Y * 0.07;
                 bones.iter_mut().for_each(|b| b.1 += by);
                 // (nobody reaches into the other's box: the edge is under the page between them)
-                let between = if i == 0 { [f32::MIN, 0.] } else { [0., f32::MAX] };
-                self.model(i + 1, file, None)?.act_between(&mut s, &bones, 0., between)?;
+                let between = if i % 2 == 0 { [f32::MIN, 0.] } else { [0., f32::MAX] };
+                self.model(i + 1, file, None)?.act_between(&mut s, &bones, by.y, between)?;
             }
         } else {
             let t = g.age as f32 * 0.003;
             // (the modes: over the beach to the sea)
-            let yaw = if matches!(g.page, Page::Menu | Page::Options) { 0.42 + 0.12 * t.sin() } else { t };
+            let calm = matches!(g.page, Page::Menu | Page::Options | Page::Party);
+            let yaw = if calm { 0.42 + 0.12 * t.sin() } else { t };
             s.eye = (stand + Vec3::new(4.5 * yaw.sin(), 1.5, 4.5 * yaw.cos())).into();
             s.target = (stand + Vec3::Y).into();
         }
         if matches!(g.page, Page::Battle | Page::Gallery) {
-            let floor = g.game.as_ref().map_or(stand.y, |f| f.players[0].floor.min(f.players[1].floor));
+            let floors = g.game.iter().flat_map(|f| &f.players).filter(|p| !p.gone).map(|p| p.floor);
+            let floor = floors.reduce(f32::min).unwrap_or(stand.y);
             s.shadow = Some(Shadow { toward, floor, alpha: 0.5, around: points });
         }
         if !matches!(g.page, Page::Select(_)) {

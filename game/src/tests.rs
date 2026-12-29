@@ -1,8 +1,10 @@
 use super::*;
 use crate::{
+    camera::{Camera, Shot},
     commands::{AHEAD, BACK, F, K, Now, P, Ring},
     fight::{Doing, LIFE, Phase},
 };
+use glam::Vec2;
 use sdk::Call;
 use std::{collections::HashMap, fs::File, io::BufReader};
 
@@ -43,6 +45,135 @@ fn commands_are_matched_back_in_time() {
     assert_eq!(ask(&next, &r, Now { action: 0xfc, frame: 16, ..idle }), None);
     // two buttons a tick apart are one press
     assert_eq!(ring(&[(0, 5), (F, 1), (F | P, 2)]).press(8), Some((1, F | P)));
+}
+
+/// Two at every arena's walls, along them and one behind the other: the camera finds a place that sees both.
+fn close_to_walls(data: &Catalog) -> Result<()> {
+    let (mut all, mut bad, mut least) = (0, vec![], f32::MAX);
+    for arena in &data.arenas {
+        let g = arena.ground()?;
+        for i in 0..16 {
+            let way = Vec2::from_angle(i as f32 * std::f32::consts::TAU / 16.);
+            let (mut p, mut stop) = (g.start, None);
+            for _ in 0..400 {
+                (p, stop) = g.keep(p, p + way * 0.1);
+                if stop.is_some() {
+                    break;
+                }
+            }
+            let Some(stop) = stop else { continue };
+            for line in [stop.out.perp(), -stop.out.perp(), stop.out, -stop.out] {
+                let mut line = line;
+                let at = [-0.5, 0.5].map(|x| g.keep(p, p + stop.out * 0.5 + line * x).0);
+                let mut c = Camera::default();
+                for _ in 0..240 {
+                    let (at, mid) = (at.to_vec(), (at[0] + at[1]) * 0.5);
+                    c.follow(
+                        &Shot { at, mid, line, floor: arena.floor.high, top: 1.7, turn: 0., zoom: 1., high: 0. },
+                        Some(&g),
+                    );
+                    if c.swap() {
+                        line = -line;
+                    }
+                }
+                let eye = Vec2::new(c.eye.x, c.eye.z);
+                let far = eye.distance((at[0] + at[1]) * 0.5);
+                (all, least) = (all + 1, least.min(far));
+                if far < 2.4 || at.iter().any(|p| g.free(*p, eye) < 1.) {
+                    bad.push(format!("{} {i} {far:.1}", arena.id));
+                }
+            }
+        }
+    }
+    eprintln!("{all} places at walls, the nearest camera {least:.2} m, {} bad: {bad:?}", bad.len());
+    assert!(bad.len() * 50 < all, "{} of {all}", bad.len());
+    Ok(())
+}
+
+/// Each fighter's head turns to the other when they stand, as far as it can, and is the motion's in an attack.
+fn heads(data: &Catalog) {
+    let all = &data.fighters;
+    let mut eyes = vec![];
+    for id in 0..all.len() {
+        for (away, high) in [(0., 0.), (0.7, 0.), (0., 1.4)] {
+            let mut f = Fight::new(Mode::Practice, &[id, 0], Rules::default());
+            let mut last = 0.;
+            for n in 0..90 {
+                f.players[1].height = high;
+                if n == 45 {
+                    f.players[1].pos.y = away;
+                }
+                f.tick(all, &Input::default());
+                let (turn, neck) = f.players[0].seen(all)[1];
+                let to = f.players[1].bones(all)[1].1 - neck;
+                last = (turn * glam::Vec3::Z).angle_between(to).to_degrees();
+            }
+            // (Brad Wong, drunk, does not get there: still nearer than his motion does)
+            let to = f.players[1].bones(all)[1].1 - f.players[0].seen(all)[1].1;
+            let plain = (f.players[0].bones(all)[1].0 * glam::Vec3::Z).angle_between(to).to_degrees();
+            assert!(last < 40. || last < plain, "{} looks {last} degrees past the other", all[id].name);
+            for (turn, at) in &f.players[0].seen(all)[15..] {
+                let to = f.players[1].bones(all)[1].1 + glam::Vec3::Y * 0.1 - *at;
+                let eye = (*turn * glam::Vec3::Z).angle_between(to).to_degrees();
+                assert!(eye < last.max(6.), "{}: an eye {eye}, the head {last}", all[id].name);
+                eyes.push(eye as i32);
+            }
+        }
+        let mut f = Fight::new(Mode::Practice, &[id, 0], Rules::default());
+        for n in 0..60 {
+            f.tick(all, &Input { pads: [u16::from(n > 40), 0, 0, 0], ..Default::default() });
+        }
+        let p = &f.players[0];
+        assert!(p.doing != Doing::Attack || p.seen(all)[1].0.angle_between(p.bones(all)[1].0) < 0.01);
+    }
+    eprintln!("eyes are off by {eyes:?} degrees");
+}
+
+/// Four fight to the end, two against two and all against all, also over the edges; and two computers that get the same
+/// pads have the same match.
+fn four(data: &Catalog) -> Result<()> {
+    let all = &data.fighters;
+    let (mut drops, mut ticks) = (0, 0);
+    for seed in 0..12 {
+        let mode = if seed % 2 == 0 { Mode::Teams } else { Mode::Free };
+        let ids = [0, 1, 2, 3].map(|i| (seed * 5 + i * 4) % all.len());
+        let mut both = [0, 1].map(|_| Fight::new(mode, &ids, Rules::default()));
+        let mut arena = &data.arenas[[0, 1, 2, 11, 21, 5][seed % 6]];
+        for f in &mut both {
+            f.stand(arena.ground()?);
+            f.com[0] = seed > 1;
+        }
+        for tick in 0.. {
+            assert!(tick < 60_000, "{seed} never ends");
+            let pad = [button::RIGHT, 1, 0, 2][tick / 9 % 4];
+            let input = Input { pads: [pad, 0, 0, 0], ..Default::default() };
+            let [a, b] = both.each_mut().map(|f| f.tick(all, &input));
+            assert_eq!((&a, both[0].hash()), (&b, both[1].hash()), "{seed} at {tick}");
+            let f = &both[0];
+            for (i, p) in f.players.iter().enumerate() {
+                assert!(p.pos.is_finite() && f.camera.eye.is_finite() && p.seen(all)[1].0.is_finite());
+                assert!(f.players[p.foe].team != p.team, "{i} is after a friend");
+                let up = matches!(p.doing, Doing::Free | Doing::Attack | Doing::Win);
+                assert!(p.hp > 0 || !up || f.left() < 2, "{i} fights on beaten: {:?}", p.doing);
+            }
+            ticks += 1;
+            if a == Event::Drop {
+                let falls = arena.falls.as_ref().context("nothing below")?;
+                arena = data.arenas.iter().find(|a| a.id == falls.to[0]).context("no arena")?;
+                for f in &mut both {
+                    f.land(all, arena.ground()?, falls.damage);
+                }
+                drops += 1;
+            }
+            if both[0].finished() && matches!(both[0].phase, Phase::Result(100..)) {
+                break;
+            }
+        }
+        let won = both[0].winner().context("nobody wins")?;
+        assert!(both[0].players.iter().all(|p| (p.doing == Doing::Win) <= (p.team == won)));
+    }
+    eprintln!("fights of four: {ticks} ticks, {drops} drops");
+    Ok(())
 }
 
 /// The rest needs a real pak: every arena and costume, and matches of all.
@@ -98,9 +229,12 @@ fn a_real_pak() -> Result<()> {
             eprintln!("{}: {meshes} meshes, {each:.2} ms", app.data.arenas[i].name);
         }
     }
+    close_to_walls(&app.data)?;
+    heads(&app.data);
+    four(&app.data)?;
     let count = app.data.fighters.len();
     let mut seen: HashMap<Doing, usize> = HashMap::new();
-    let (mut hits, mut drops, mut slams) = (0, 0, 0);
+    let (mut hits, mut drops, mut slams, mut silent) = (0, 0, 0, 0);
     let mut moves = std::collections::HashSet::new();
     let (mut words, mut ticks) = (HashMap::new(), 0u32);
     for id in 0..count {
@@ -115,12 +249,12 @@ fn a_real_pak() -> Result<()> {
         for (i, a) in all[id].actions.iter().enumerate() {
             assert!(a.2 > 16 || a.2 == 0 || a.2 == 13 || all[id].has(a.0), "{} {i:x} has no motion", all[id].name);
         }
-        let mut f = Fight::new(Mode::Demo, [id, (id + 1) % count], Rules::default());
+        let mut f = Fight::new(Mode::Demo, &[id, (id + 1) % count], Rules::default());
         let mut arena = &app.data.arenas[id % app.data.arenas.len()];
         f.stand(arena.ground()?);
         for tick in 0..60_000 {
             assert!(tick < 50_000, "{id} never ends");
-            let from = [0, 1].map(|i| f.players[i].pos);
+            let from = f.players.iter().map(|p| p.pos).collect::<Vec<_>>();
             let event = f.tick(all, &Input::default());
             let ground = f.ground.clone().context("no ground")?;
             let inside = !matches!(f.phase, Phase::Ready(_) | Phase::Drop(..));
@@ -136,16 +270,21 @@ fn a_real_pak() -> Result<()> {
                     drops += 1;
                 }
                 Event::Leave => break,
-                Event::Hit(_) => hits += 1,
+                Event::Hit(j) => {
+                    hits += 1;
+                    // a blow is heard in the tick it lands (a throw has its own times)
+                    let struck = matches!(f.players[j].doing, Doing::Hit | Doing::Fall);
+                    silent += usize::from(struck && !f.cues.iter().any(|c| matches!(c, Cue::Common(_))));
+                }
                 _ => {}
             }
             ticks += 1;
-            slams += f.cues.iter().filter(|c| **c == Cue::Common(5)).count();
+            slams += f.cues.iter().filter(|c| **c == Cue::Common(7)).count();
             if let Some((w, 60, _)) = f.word {
                 *words.entry(w).or_insert(0) += 1;
             }
             for p in &f.players {
-                assert!((-9. ..4.5).contains(&p.height), "{id} {}", p.height);
+                assert!((-90. ..9.1).contains(&p.height), "{id} {}", p.height);
                 let bones = p.seen(all);
                 assert!(bones.iter().all(|b| b.1.is_finite() && b.0.is_finite()));
                 *seen.entry(p.doing).or_default() += 1;
@@ -156,6 +295,7 @@ fn a_real_pak() -> Result<()> {
     }
     eprintln!("{ticks} ticks, {hits} hits, {slams} slams, {drops} drops, {} different motions, {words:?}", moves.len());
     eprintln!("{seen:?}");
+    assert_eq!(silent, 0, "blows without a sound");
     for f in &app.data.fighters {
         assert!(f.grab().is_some(), "{} has no plain throw", f.name);
     }
@@ -166,7 +306,7 @@ fn a_real_pak() -> Result<()> {
     let all = &app.data.fighters;
     for id in 0..all.len() - 1 {
         for (way, kinds) in [(button::UP, [0, 1]), (0, [2, 3]), (button::DOWN, [4, 5])] {
-            let mut f = Fight::new(Mode::Practice, [id, 0], Rules::default());
+            let mut f = Fight::new(Mode::Practice, &[id, 0], Rules::default());
             for n in 0..140 {
                 let pad = if n > 130 { button::LEFT | way | 4 } else { 0 };
                 f.tick(all, &Input { pads: [pad, 0, 0, 0], ..Default::default() });
@@ -178,14 +318,49 @@ fn a_real_pak() -> Result<()> {
             );
         }
     }
+    // up steps away from the camera and down towards it, on either side
+    for id in 0..all.len() {
+        for side in [1., -1.] {
+            for (pad, away) in [(button::UP, true), (button::DOWN, false)] {
+                let mut f = Fight::new(Mode::Practice, &[id, 0], Rules::default());
+                for n in 0..60 {
+                    if n == 20 {
+                        f.players.iter_mut().for_each(|p| (p.pos.x, p.face) = (p.pos.x * side, p.face * side));
+                    }
+                    let from = f.camera.eye.z;
+                    let pad = if (40..43).contains(&n) { pad } else { 0 };
+                    f.tick(all, &Input { pads: [pad, 0, 0, 0], ..Default::default() });
+                    assert!(n < 1 || from > 1., "{from}");
+                }
+                let z = f.players[0].pos.y;
+                assert!(z.abs() > 0.1 && (z < 0.) == away, "{id} on {side}: {pad:x} goes to {z}");
+            }
+        }
+    }
+    // a jump leaves the floor at its 8th frame, is 28 ticks in the air and comes down as far away as on the disc
+    for (pad, far) in [(0, 0.), (button::RIGHT, 1.35), (button::LEFT, -1.3)] {
+        let mut f = Fight::new(Mode::Practice, &[0, 0], Rules::default());
+        f.players[1].pos.x = f.players[0].pos.x + 3.;
+        let (mut from, mut air) = (f.players[0].pos.x, 0);
+        for n in 0..90 {
+            let pads = [if (30..38).contains(&n) { button::UP | pad } else { 0 }, 0, 0, 0];
+            f.tick(all, &Input { pads, ..Default::default() });
+            if f.players[0].doing != Doing::Jump && air == 0 {
+                from = f.players[0].pos.x;
+            }
+            air += i32::from(f.players[0].height > 0.);
+        }
+        let gone = f.players[0].pos.x - from;
+        assert!((26..=28).contains(&air) && (gone - far).abs() < 0.1, "{pad:x}: {air} ticks, {gone} m");
+    }
     // practice heals, and losing the focus stops the game
     let all = &app.data.fighters;
-    let mut f = Fight::new(Mode::Practice, [0, 0], Rules::default());
+    let mut f = Fight::new(Mode::Practice, &[0, 0], Rules::default());
     let press = |f: &mut Fight, n: u32, pad: u16| {
         for _ in 0..n {
             f.tick(all, &Input { pads: [pad, 0, 0, 0], ..Default::default() });
             if std::env::var_os("OK_DOA3_TRACE").is_some() {
-                let [a, b] = &f.players;
+                let (a, b) = (&f.players[0], &f.players[1]);
                 eprintln!(
                     "{pad:x} {:?} {:x} {} {:.2?} | {:?} {:.2?} {}",
                     a.doing, a.action, a.frame, a.pos, b.doing, b.pos, b.hp
@@ -225,6 +400,10 @@ fn a_real_pak() -> Result<()> {
             }
             None => assert_eq!(app.session.page, Page::Menu, "a locked mode opens"),
             Some(mode) => {
+                if *mode == Mode::Versus {
+                    assert_eq!(app.session.page, Page::Party);
+                    press(&mut app, &[Key::Start])?;
+                }
                 assert_eq!(app.session.page, Page::Select(0));
                 press(&mut app, &[Key::Start])?;
                 if !mode.ladder() {
@@ -236,7 +415,7 @@ fn a_real_pak() -> Result<()> {
                     let f = app.session.game.as_mut().context("no fight")?;
                     assert_eq!(f.mode, want);
                     f.phase = Phase::Result(60);
-                    (f.wins, f.players[1].hp) = ([2, 0], 0);
+                    (f.wins, f.players[1].hp) = ([2, 0, 0, 0], 0);
                     f.players[0].hp = 100;
                     press(&mut app, &[Key::Start])?;
                 }
@@ -245,7 +424,7 @@ fn a_real_pak() -> Result<()> {
                     let f = app.session.game.as_mut().context("no fight")?;
                     assert_eq!(f.players[0].hp, 100 + LIFE / 5);
                     f.phase = Phase::Result(60);
-                    (f.wins, f.players[0].hp) = ([0, 1], 0);
+                    (f.wins, f.players[0].hp) = ([0, 1, 0, 0], 0);
                     press(&mut app, &[Key::Start])?;
                     assert_eq!(app.session.bout, LADDER);
                 }

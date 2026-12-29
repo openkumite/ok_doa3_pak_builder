@@ -86,8 +86,13 @@ pub mod op {
     pub const CATCH: [u16; 2] = [0x1a, 0x1b];
     /// Stunned without a way out.
     pub const LOST: u16 = 0x20;
-    /// What a hit and a counter hit sound like.
+    /// How the next hit and counter hit sound; and in the victim's script: now.
     pub const SOUND: [u16; 2] = [0x22, 0x2d];
+    pub const STRUCK: u16 = 0x23;
+    /// One of `Fighter::cries`: of the first 3, of the last 3.
+    pub const CRY: [u16; 2] = [0x3f, 0x58];
+    /// A step on the floor, a body.
+    pub const FLOOR: [u16; 2] = [0x51, 0x52];
 }
 impl Script {
     /// The frames where `op` is, with its number.
@@ -118,6 +123,8 @@ pub struct Fighter {
     /// How far they are thrown.
     pub weight: f32,
     pub song: u8,
+    /// Clips of their voice (the high byte: whose).
+    pub cries: Vec<u16>,
     pub voice: String,
     motions: String,
     pub skeleton: [V3; NBONES],
@@ -131,6 +138,8 @@ pub struct Fighter {
     pub held: Vec<Vec<u16>>,
     pub grabs: Vec<Vec<u16>>,
     reactions: Vec<Reaction>,
+    /// How the head may turn (the converter's `fight::head`).
+    pub head: ([i16; 8], f32, [[i16; 2]; 9]),
     /// Bones that hit, each with one of the spheres.
     pub parts: Vec<Vec<(usize, usize)>>,
     pub spheres: Vec<[f64; 4]>,

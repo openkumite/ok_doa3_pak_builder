@@ -1,6 +1,7 @@
-//! The fight's camera: beside the two, as near as both fit, round what stands in its way.
+//! The fight's camera: beside the fighters, as near as all fit, round what stands in its way.
 use crate::ground::Ground;
 use glam::{Vec2, Vec3};
+use std::f32::consts::{FRAC_PI_2, PI};
 
 pub const FOV: f32 = 0.62;
 /// The game's own framing: metres of picture beside the two, how near and how far it goes, how high it looks.
@@ -22,8 +23,9 @@ pub struct Camera {
 
 /// What it is to show.
 pub struct Shot {
-    /// The two, on the floor.
-    pub at: [Vec2; 2],
+    /// All of them, on the floor, and the middle between the two farthest apart.
+    pub at: Vec<Vec2>,
+    pub mid: Vec2,
     /// From the left of the picture to the right.
     pub line: Vec2,
     /// The floor between them, and the higher one's head over it.
@@ -41,27 +43,34 @@ impl Camera {
         self.set = false;
     }
     pub fn follow(&mut self, s: &Shot, ground: Option<&Ground>) {
-        let mid = (s.at[0] + s.at[1]) * 0.5;
+        let mid = s.mid;
         let rise = (s.top - 1.8).max(0.);
-        let gap = s.at[0].distance(s.at[1]);
+        let gap = 2. * s.at.iter().map(|p| p.distance(mid)).fold(0., f32::max);
+        // (among more than two somebody stands nearer to it)
+        let gap = if s.at.len() > 2 { gap * 1.25 } else { gap };
         let d = ((gap + BESIDE) * 0.47 / (FOV * 0.5).tan()).max(1.8 + 2. * rise).clamp(NEAR, FAR) * s.zoom;
         let out = |turn: f32| Vec2::from_angle(turn).rotate(s.line.perp());
         // how much of the way out is free there, for the middle and for both of them
         let free = |turn: f32| {
             let eye = mid + out(turn) * (d + CLEAR);
-            let [a, b] = s.at.map(|p| mid.lerp(p, 0.8));
-            ground.map_or(1., |g| g.free(mid, eye).min(g.free(a, eye)).min(g.free(b, eye)))
+            ground.map_or(1., |g| s.at.iter().fold(g.free(mid, eye), |f, p| f.min(g.free(mid.lerp(*p, 0.8), eye))))
         };
         // the nearest way round that is (a little too near is better than round); it changes its mind only for a better one
-        let ways = (0..13).map(|i| s.turn + ((i + 1) / 2) as f32 * if i % 2 == 0 { 0.16 } else { -0.16 });
-        let cost = |t: &f32| (0.8 - free(*t)).max(0.) * 8. + (t - s.turn).abs() * 0.5 + (t - self.turn).abs();
+        let ways = (0..39).map(|i| s.turn + ((i + 1) / 2) as f32 * if i % 2 == 0 { 0.16 } else { -0.16 });
+        // (from the other side they look as good, from behind one of them they do not)
+        let cost = |t: &f32| {
+            let off = (t - s.turn).abs();
+            (0.8 - free(*t)).max(0.) * 8. + off.min(PI - off).abs() * 0.5 + (t - self.turn).abs() + 4. * t.sin().powi(4)
+        };
         let goal = ways.min_by(|a, b| cost(a).total_cmp(&cost(b))).unwrap_or(s.turn);
-        self.turn = if self.set { self.turn + ((goal - self.turn) * 0.08).clamp(-0.03, 0.03) } else { goal };
+        self.turn = if self.set { self.turn + ((goal - self.turn) * 0.08).clamp(-0.05, 0.05) } else { goal };
         let away = out(self.turn);
         let wall = ground.map_or(1., |g| g.free(mid, mid + away * (d + CLEAR)));
+        let full = d;
         let d = ((d + CLEAR) * wall - CLEAR).max(1.6);
         let eye = mid + away * d;
-        let up = s.floor + HIGH + s.high + (d - 5.).max(0.) * 0.25;
+        // (from too near it looks down on them)
+        let up = s.floor + HIGH + s.high + (d - 5.).max(0.) * 0.25 + (full - d) * 0.4;
         let eye = Vec3::new(eye.x, up.max(ground.map_or(0., |g| g.height(eye)) + 0.35), eye.y);
         let target = Vec3::new(mid.x, s.floor + HIGH + 0.6 * rise, mid.y);
         if self.set {
@@ -80,6 +89,29 @@ impl Camera {
             }
         }
     }
+    /// Over the shoulder of the one above, who stands on `floor` and goes `way`, at who falls (0x22F20). As long as the
+    /// floor hides them (`out` 0, 1: past its edge) it looks where they went.
+    pub fn over(&mut self, above: Vec3, floor: f32, way: Vec2, falls: Vec3, out: f32, ground: Option<&Ground>) {
+        let from = Vec2::new(above.x, above.z);
+        let back = way * (-1.4 - out) + way.perp() * 0.7;
+        let free = ground.filter(|_| out == 0.).map_or(1., |g| g.free(from, from + back * 1.2) * 1.2 - 0.2);
+        let eye = from + back * free.clamp(0.1, 1.);
+        let eye = Vec3::new(eye.x, above.y + 1.5 + 1.3 * out, eye.y);
+        let edge = Vec3::new(falls.x, falls.y.max(floor + 0.2), falls.z);
+        let target = edge.lerp(falls, out * out * (3. - 2. * out));
+        let part = if self.set { 0.25 } else { 1. };
+        self.eye += (eye - self.eye) * part;
+        self.target += (target - self.target) * part;
+        (self.turn, self.set) = (0., true);
+    }
+    /// Whether it has come to the other side of the two: from now on it counts from there, on the line turned round.
+    pub fn swap(&mut self) -> bool {
+        let over = self.turn.abs() > FRAC_PI_2 + 0.15;
+        if over {
+            self.turn -= PI.copysign(self.turn);
+        }
+        over
+    }
 }
 
 #[cfg(test)]
@@ -89,7 +121,8 @@ mod tests {
     #[test]
     fn both_are_in_the_picture() {
         let shot = |gap: f32| Shot {
-            at: [Vec2::new(-gap / 2., 0.), Vec2::new(gap / 2., 0.)],
+            mid: Vec2::ZERO,
+            at: vec![Vec2::new(-gap / 2., 0.), Vec2::new(gap / 2., 0.)],
             line: Vec2::X,
             floor: 2.,
             top: 1.7,

@@ -1,4 +1,4 @@
-//! Local 60 Hz matches. Both players are resolved against the same positions, so attacks can trade.
+//! 60 Hz matches of two to four. All are resolved against the same positions, so attacks can trade.
 //!
 //! The disc says what a command starts, when and with which limb it hits, for how much, how each opponent reacts, what
 //! a throw or a hold does, how far everything carries and how long it lasts, how hard counters and juggles hit, how
@@ -9,19 +9,30 @@ use crate::{
     data::{Bones, Fighter, NONE, Reaction, ground, op, react, state},
     ground::{Ground, Stop},
 };
-use glam::{Vec2, Vec3};
+use glam::{Quat, Vec2, Vec3};
 use kumite_sdk::{Input, Key, button};
-use std::rc::Rc;
+use std::{f32::consts::PI, rc::Rc};
 
 pub const CLOCK: u16 = 60 * 60;
 pub const LIFE: u16 = 240;
 const READY: u16 = 90;
 /// Without an arena.
 pub const RADIUS: f32 = 5.;
-const FAR: f32 = 4.6;
+/// How far two get from each other; if there are more of them.
+const FAR: [f32; 2] = [4.6, 7.];
 const APART: f32 = 0.5;
 /// The kind of a launch (`Common::gravities`) that jumps fall like.
 const PLAIN: [f32; 4] = [0.006, 0.006, 1., 0.];
+/// A jump (0x32F9E0): the frame it leaves the floor, its ticks in the air, and how far ahead, up and back go.
+const OFF: u16 = 8;
+const AIR: f32 = 28.;
+const AWAY: [f32; 3] = [1.35, 0., -1.3];
+/// What a long fall takes from the speed up in a tick, and how fast it gets.
+const DEEP: f32 = 0.003;
+const FAST: f32 = -0.35;
+/// The frame of `common::LEAP` that leaves the floor, and how: up, ahead.
+const LEAPS: u16 = 20;
+const LEAP: [f32; 2] = [0.11, 0.075];
 /// So much damage in one stun, and one falls; after a high counter.
 const STUNNED: [u16; 2] = [40, 60];
 /// How long the picture takes from one motion to the next.
@@ -44,6 +55,9 @@ mod common {
     /// Ahead, up, back.
     pub const JUMP: [u16; 3] = [0x36, 0x37, 0x3e];
     pub const LAND: u16 = 0x40;
+    /// Over an edge after the other, and down there.
+    pub const LEAP: u16 = 0x39;
+    pub const LEAPT: u16 = 0x42;
     pub const RISE: std::ops::Range<u16> = 0x46..0x4e;
     pub const LIE: std::ops::Range<u16> = 0x6e..0x70;
     pub const GUARD: [u16; 2] = [0xd0, 0xd1];
@@ -67,6 +81,9 @@ pub enum Mode {
     /// Against the computer, against each other, and two computers.
     Solo,
     Versus,
+    /// Two against two, and everybody against everybody.
+    Teams,
+    Free,
     Watch,
     Practice,
     /// What the title shows when nobody plays.
@@ -75,6 +92,17 @@ pub enum Mode {
 impl Mode {
     pub fn ladder(self) -> bool {
         matches!(self, Mode::Story | Mode::Attack | Mode::Survival)
+    }
+    /// Where player i of `n` starts, from the middle: the first two face each other along `line`.
+    fn place(self, i: usize, n: usize, line: Vec2) -> Vec2 {
+        let side = if i.is_multiple_of(2) { -1. } else { 1. };
+        match self {
+            _ if n == 2 => line * side,
+            // (partners beside each other)
+            Mode::Teams => line * side + line.perp() * if i < 2 { 0.7 } else { -0.7 },
+            _ if i < 2 => line * side * 1.3,
+            _ => line.perp() * side * 1.3,
+        }
     }
 }
 
@@ -125,8 +153,55 @@ pub enum Doing {
 }
 use Doing::*;
 
+/// Where the head looks: its turns in the world, those of the chest then (yaw, pitch), and which way round it went to
+/// somebody behind.
+#[derive(Clone, Copy, Default)]
+struct Gaze {
+    yaw: f32,
+    pitch: f32,
+    roll: f32,
+    lean: f32,
+    chest: [f32; 2],
+    side: f32,
+    /// The motion does not have the head.
+    on: bool,
+    /// The eyes' yaw and pitch on it.
+    eyes: [[f32; 2]; 2],
+}
+impl Gaze {
+    fn turn(&self) -> Quat {
+        let x = Quat::from_rotation_x;
+        Quat::from_rotation_y(self.yaw) * x(self.pitch) * Quat::from_rotation_z(self.roll) * x(self.lean)
+    }
+    /// As the motion turns the head.
+    fn of(head: Quat, chest: [f32; 2]) -> Self {
+        let (x, y, z) = (head * Vec3::X, head * Vec3::Y, head * Vec3::Z);
+        let g = Self {
+            yaw: z.x.atan2(z.z),
+            pitch: (-z.y).atan2(z.x.hypot(z.z)),
+            roll: x.y.atan2(y.y),
+            chest,
+            ..Self::default()
+        };
+        // (upside down)
+        if y.y < 0. { Self { yaw: g.yaw + PI, pitch: PI - g.pitch, roll: g.roll + PI, ..g } } else { g }
+    }
+}
+/// An angle from -PI to PI.
+fn wrap(a: f32) -> f32 {
+    (a + PI).rem_euclid(2. * PI) - PI
+}
+
 #[derive(Clone)]
 pub struct Player {
+    /// Who fights on the same side has the same.
+    pub team: usize,
+    /// The one of the others they face, and who hit them last.
+    pub foe: usize,
+    by: usize,
+    /// Beaten, and left behind in the arena above.
+    pub gone: bool,
+    gaze: Option<Gaze>,
     pub fighter: usize,
     /// Where the hips are.
     pub pos: Vec2,
@@ -156,6 +231,9 @@ pub struct Player {
     still: u16,
     /// Up to which frame the script is done.
     heard: i32,
+    /// How their next hit and counter hit sound, and whether the last they took was one.
+    blow: [u16; 2],
+    countered: bool,
     /// In a critical stun: its damage so far, whether a high counter began it, from which frame a hold gets out.
     stun: Option<(u16, bool, u16)>,
     /// How the juggle began.
@@ -163,6 +241,8 @@ pub struct Player {
     /// Ticks since the last command: presses before it are done with.
     since: i16,
     ring: Ring,
+    /// They look to the right of the picture.
+    right: bool,
     /// Buttons of the last ticks not in the ring yet, to take two for one press.
     wait: (u8, u8),
     /// Hits of this motion that met something, one bit each.
@@ -184,13 +264,18 @@ pub struct Player {
 }
 
 impl Player {
-    fn new(fighter: usize, x: f32) -> Self {
+    fn new(i: usize, team: usize, fighter: usize, pos: Vec2) -> Self {
         Self {
+            team,
+            foe: i ^ 1,
+            by: i ^ 1,
+            gone: false,
+            gaze: None,
             fighter,
-            pos: Vec2::new(x, 0.),
+            pos,
             height: 0.,
             floor: 0.,
-            face: Vec2::new(-x.signum(), 0.),
+            face: -pos.normalize_or(Vec2::X),
             hp: LIFE,
             doing: Free,
             action: common::STANCE,
@@ -207,21 +292,32 @@ impl Player {
             part: 0.,
             still: 0,
             heard: -1,
+            blow: [0, 5],
+            countered: false,
             stun: None,
             began: Counter::None,
             since: 0,
             ring: Ring::default(),
+            right: pos.x < 0.,
             wait: (0, 0),
             struck: 0,
             juggled: 0,
             owed: vec![],
             lie: 0,
-            stood: Vec2::new(x, 0.),
+            stood: pos,
             left: NONE,
             low: false,
             slammed: false,
             lent: None,
         }
+    }
+    /// A tick of a fall without a floor.
+    fn fly(&mut self, all: &[Fighter], pull: f32) {
+        self.pos += self.drift;
+        self.height += self.rise;
+        self.rise = (self.rise - pull).max(FAST);
+        self.frame = (self.frame + 1).min(self.from(all).length(self.motion) - 1);
+        self.fresh = (self.fresh + 1).min(BLEND);
     }
     /// Who has this motion.
     fn from<'a>(&self, all: &'a [Fighter]) -> &'a Fighter {
@@ -242,7 +338,111 @@ impl Player {
                 *n = (w.0.slerp(n.0, t), w.1.lerp(n.1, t));
             }
         }
+        if let Some(g) = self.gaze {
+            let (was, neck) = now[1];
+            if g.on {
+                now[1].0 = g.turn();
+            }
+            let head = now[1].0;
+            for (k, [yaw, pitch]) in g.eyes.into_iter().enumerate() {
+                let (turn, at) = &mut now[15 + k];
+                *at = neck + head * (was.inverse() * (*at - neck));
+                *turn = head * Quat::from_rotation_y(yaw) * Quat::from_rotation_x(pitch);
+            }
+        }
         now
+    }
+    /// The eyes' next turns on the head: to `at` too, within what each can (0x8F5A0).
+    fn eyes(&self, all: &[Fighter], at: Vec3) -> [[f32; 2]; 2] {
+        let mut eyes = [[0.; 2]; 2];
+        if self.hp == 0 || self.doing == Win {
+            return eyes;
+        }
+        let bones = self.seen(all);
+        let round = all[self.fighter].head.2.map(|p| p.map(|v| f32::from(v) * PI / 32768.));
+        // (nothing is nearer than a metre)
+        let way = at - bones[1].1;
+        let at = bones[1].1 + way * (1. / way.length().max(0.01)).max(1.);
+        for k in 0..2 {
+            let way = bones[1].0.inverse() * (at - bones[15 + k].1);
+            let (mut yaw, pitch) = (way.x.atan2(way.z), (-way.y).atan2(way.x.hypot(way.z)));
+            // (the two do not look apart)
+            if k == 1 && eyes[0][0] < f32::to_radians(-10.) && yaw > f32::to_radians(20.) {
+                yaw = eyes[0][0];
+            }
+            // the other eye's are its mirror
+            let side = if k == 0 { 1. } else { -1. };
+            let part = round.windows(2).fold(1f32, |part, e| {
+                let ([x, y], d) = (e[0], [e[0][0] - e[1][0], e[0][1] - e[1][1]]);
+                let t = (d[0] * y * side - d[1] * side * x) / (d[0] * yaw - d[1] * side * pitch);
+                if t > 0. && t < part { t } else { part }
+            });
+            eyes[k] = [yaw * part, pitch * part];
+        }
+        eyes
+    }
+    /// Whether they look at the other in what they do, and then whether the head goes with the chest (0x8E3C0).
+    fn looks(&self, all: &[Fighter]) -> Option<bool> {
+        if !matches!(self.doing, Free | Step) {
+            return None;
+        }
+        match self.action {
+            common::RUN | 6 => None,
+            0..0x12 | 0x14 | 0x30..0x34 | 0xd0..0xd4 => Some(false),
+            0x12..0x30 => Some(true),
+            // (stances of their own)
+            0xf4..=0xfc | 0xfe..=0x104 if all[self.fighter].name == "Helena" => Some(false),
+            0x100..0x104 if all[self.fighter].name == "Jann Lee" => Some(false),
+            0xfc if all[self.fighter].name == "Ayane" => Some(false),
+            _ => None,
+        }
+    }
+    /// The head's next tick: towards `at`, or as the motion has it (0x8EAE0).
+    fn look(&mut self, all: &[Fighter], at: Vec3) {
+        const UNIT: f32 = PI / 32768.;
+        let looks = self.looks(all);
+        if let Some(g) = &mut self.gaze {
+            g.on = false;
+        }
+        let bones = self.seen(all);
+        let (body, (head, neck)) = (bones[0].0, bones[1]);
+        let (x, y, z) = (body * Vec3::X, body * Vec3::Y, body * Vec3::Z);
+        let chest = [(-x.z).atan2(x.x), (-z.y).atan2(y.y)];
+        let was = self.gaze.filter(|_| looks.is_some());
+        let mut g = was.unwrap_or_else(|| Gaze::of(head, chest));
+        if let Some(mut held) = looks {
+            let (limits, high, _) = all[self.fighter].head;
+            let [down, up, left, right, pitch, yaw, lean, roll] = limits.map(f32::from);
+            let way = at - (neck + y * high);
+            // from the chest on; somebody behind them is looked at over the shoulder it went to first
+            let mut to = wrap(way.x.atan2(way.z) - chest[0]);
+            if to.abs() > PI * 5. / 6. {
+                g.side = if g.side == 0. { -1. } else { g.side };
+                to = g.side * PI * 5. / 6.;
+            } else if to.abs() > PI / 3. {
+                (g.side, to) = if g.side == -to.signum() { (0., 0.) } else { (to.signum(), to) };
+            } else {
+                g.side = 0.;
+            }
+            let goal = [wrap(to + yaw * UNIT), wrap((-way.y).atan2(way.x.hypot(way.z)) - chest[1] + pitch * UNIT)];
+            let near = [goal[0].clamp(right * UNIT, left * UNIT), goal[1].clamp(down * UNIT, up * UNIT)];
+            held |= near != goal;
+            // how far it is from the chest's way now
+            let last = if held { g.chest } else { chest };
+            let now = [wrap(g.yaw - last[0]), wrap(g.pitch - last[1])];
+            let by = [0, 1].map(|k| wrap(near[k] - now[k]));
+            let step = |by: f32, part: f32, most: f32| (by * part).clamp(-most.to_radians(), most.to_radians());
+            // (back to the front it is faster)
+            let turn = if (by[0] >= 0.) == (now[0] >= 0.) { step(by[0], 0.125, 6.) } else { step(by[0], 0.25, 12.) };
+            g.yaw = wrap(chest[0] + now[0] + turn);
+            g.pitch = wrap(chest[1] + now[1] + step(by[1], 0.125, 4.));
+            g.roll += step(wrap(near[0] * roll / 256. - g.roll), 0.25, 4.);
+            g.lean += step(near[0].abs() * lean / 256. - g.lean, 0.5, 1.);
+            (g.chest, g.on) = (chest, true);
+        }
+        self.gaze = Some(g);
+        g.eyes = self.eyes(all, at);
+        self.gaze = Some(g);
     }
     fn play(&mut self, all: &[Fighter], doing: Doing, motion: u16) {
         self.was = Some(self.seen(all));
@@ -477,6 +677,7 @@ impl Player {
             }
         }
         match self.doing {
+            Jump if self.frame < OFF && common::JUMP.contains(&self.action) => {}
             Jump | JumpAttack | Fall => {
                 self.pos += self.drift;
                 self.height += self.rise;
@@ -492,7 +693,8 @@ impl Player {
                     } else if self.doing == Fall {
                         self.turn_into(all, Down, common::LIE);
                     } else {
-                        self.act(all, Land, common::LAND);
+                        let from = if self.action == common::LEAP { common::LEAPT } else { common::LAND };
+                        self.act(all, Land, from);
                     }
                 }
             }
@@ -543,8 +745,10 @@ impl Player {
             // (a guard button that comes a little later makes it a high hold)
             let k = if ahead { 0 } else { 1 + usize::from(back) };
             self.act(all, Jump, common::JUMP[k]);
-            self.rise = 0.103;
-            (self.drift, self.pull) = (self.face * [0.04, 0., -0.03][k], PLAIN);
+            // (the disc's motions of the other two are the stance: they never got their own)
+            self.play(all, Jump, all[self.fighter].action(common::JUMP[1]).0);
+            self.rise = PLAIN[0] * AIR * 0.5 - 1e-4;
+            (self.drift, self.pull) = (self.face * (AWAY[k] / AIR), PLAIN);
         } else if way & DOWN != 0 {
             self.go(all, Free, common::CROUCH[if ahead { 1 } else { 2 * usize::from(back) }]);
         } else if twice && age < 3 && (way == AHEAD || way == BACK) {
@@ -553,7 +757,8 @@ impl Player {
         } else if ahead || back {
             self.go(all, Free, common::WALK[usize::from(back)]);
         } else if way == 0 && age == 1 && lasted < 7 && (last == UP || last == DOWN) {
-            self.act(all, Step, common::SIDE[usize::from(last == DOWN)]);
+            // (up is into the picture, whichever way they look)
+            self.act(all, Step, common::SIDE[usize::from((last == DOWN) == self.right)]);
         } else {
             self.go(all, Free, common::STANCE);
         }
@@ -607,7 +812,7 @@ enum Counter {
     Stunned,
     Back,
 }
-/// A sound to play now: of a player's voice, one of the common ones, or one of the announcer's.
+/// A sound to play now: of a player's voice (which player), one of the common ones, or one of the announcer's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cue {
     Voice(usize, u16),
@@ -628,10 +833,14 @@ mod line {
 
 pub struct Fight {
     pub mode: Mode,
-    pub players: [Player; 2],
+    /// Two to four. The even ones are on the left.
+    pub players: Vec<Player>,
+    /// Who of them the computer plays. The others get the pads in their order.
+    pub com: [bool; 4],
     /// From the left of the picture to the right; it turns as the players go round each other.
     pub line: Vec2,
-    pub wins: [u8; 2],
+    /// Of the teams.
+    pub wins: [u8; 4],
     pub phase: Phase,
     pub time: u16,
     pub rules: Rules,
@@ -641,6 +850,8 @@ pub struct Fight {
     pub list: bool,
     pub puffs: Vec<Puff>,
     pub camera: Camera,
+    /// Whose direction was held when left and right changed places: it means the same until it is let go.
+    turned: [bool; 4],
     pub round: u16,
     pub ticks: u32,
     pub cues: Vec<Cue>,
@@ -650,10 +861,12 @@ pub struct Fight {
     pub word: Option<(&'static str, u8, usize)>,
     /// How long the camera shakes yet.
     pub shake: u8,
+    /// Where the one who falls went over, and the way back from there.
+    edge: (Vec2, Vec2),
     quiet: u16,
     seed: u32,
-    cpu: [u16; 2],
-    think: [u8; 2],
+    cpu: [u16; 4],
+    think: [u8; 4],
 }
 
 #[derive(PartialEq, Eq, Debug)]
@@ -669,47 +882,96 @@ pub enum Event {
     Leave,
 }
 
-/// How a hit sounds whose script has nothing.
-const STRUCK: u16 = 3;
-/// And a wall.
-const SLAMMED: u16 = 5;
+/// How steps and bodies sound on the floor and in water, by their ops' numbers from 1 on (0x32DFBC, 0x32DEDC).
+const FLOORS: [[[u16; 5]; 2]; 2] =
+    [[[0x34, 0x22, 0x12, 0xf, NONE], [0x40, 0x41, 0x12, 0xf, NONE]], [[18, 15, 16, 17, 19], [67, 67, 70, 70, 70]]];
 /// How long the last blow is slow.
 const SLOW: u16 = 30;
 /// So many puffs at once.
 pub const PUFFS: usize = 24;
 
 impl Fight {
-    pub fn new(mode: Mode, ids: [usize; 2], rules: Rules) -> Self {
-        let mut players = [Player::new(ids[0], -1.), Player::new(ids[1], 1.)];
-        players.iter_mut().for_each(|p| p.hp = rules.life);
+    pub fn new(mode: Mode, ids: &[usize], rules: Rules) -> Self {
+        let team = |i: usize| if mode == Mode::Teams { i % 2 } else { i };
+        let player =
+            |(i, &id)| Player { hp: rules.life, ..Player::new(i, team(i), id, mode.place(i, ids.len(), Vec2::X)) };
         Self {
             mode,
-            players,
+            players: ids.iter().enumerate().map(player).collect(),
+            com: match mode {
+                Mode::Demo | Mode::Watch => [true; 4],
+                Mode::Versus | Mode::Practice => [false; 4],
+                _ => [false, true, true, true],
+            },
             rules,
             line: Vec2::X,
             phase: if mode == Mode::Practice { Phase::Play } else { Phase::Ready(READY) },
-            wins: [0; 2],
+            wins: [0; 4],
             time: rules.time,
             paused: false,
             cursor: 0,
             list: false,
             puffs: vec![],
             camera: Camera::default(),
+            turned: [false; 4],
             round: 1,
             ticks: 0,
             cues: vec![],
             ground: None,
             word: None,
             shake: 0,
+            edge: (Vec2::ZERO, Vec2::X),
             quiet: 0,
             seed: 9029,
-            cpu: [0; 2],
-            think: [0; 2],
+            cpu: [0; 4],
+            think: [0; 4],
         }
     }
+    /// The team that has the most life left.
     pub fn winner(&self) -> Option<usize> {
-        let [a, b] = [self.players[0].hp, self.players[1].hp];
-        (a != b).then_some(usize::from(a < b))
+        let mut life = [0; 4];
+        self.players.iter().for_each(|p| life[p.team] += p.hp);
+        let most = life.into_iter().max()?;
+        life.iter().position(|&l| l == most).filter(|_| life.iter().filter(|&&l| l == most).count() == 1)
+    }
+    /// How many teams still stand.
+    pub fn left(&self) -> usize {
+        (0..4).filter(|&t| self.players.iter().any(|p| p.team == t && p.hp > 0)).count()
+    }
+    /// Who are not on i's side, the one they face first.
+    fn enemies(&self, i: usize) -> impl Iterator<Item = usize> + use<> {
+        let foe = self.players[i].foe;
+        let teams: Vec<_> = self.players.iter().map(|p| p.team).collect();
+        let rest = (0..teams.len()).filter(move |&j| j != foe && teams[j] != teams[i]);
+        std::iter::once(foe).chain(rest)
+    }
+    /// Among more than two each faces the nearest who still stands, and changes only for a much nearer one.
+    fn aim(&mut self) {
+        for i in 0..if self.players.len() > 2 { self.players.len() } else { 0 } {
+            let p = &self.players[i];
+            let far = |j: usize| {
+                let q = &self.players[j];
+                let kept = if j == p.foe { 0.7 } else { 0. };
+                p.pos.distance(q.pos) - kept + if q.hp == 0 { 1000. } else { 0. }
+            };
+            if matches!(p.doing, Free | Down | Rise)
+                && let Some(j) = self.enemies(i).min_by(|&a, &b| far(a).total_cmp(&far(b)))
+            {
+                self.players[i].foe = j;
+            }
+        }
+    }
+    /// All of it in one number: two computers that play the same match have the same.
+    pub fn hash(&self) -> u32 {
+        let mut h = self.ticks ^ self.seed;
+        let mut add = |n: u32| h = (h ^ n).wrapping_mul(0x0100_0193).rotate_left(5);
+        for p in &self.players {
+            let place = [p.pos.x, p.pos.y, p.height, p.face.x, p.face.y].map(f32::to_bits);
+            place.into_iter().for_each(&mut add);
+            [p.hp, p.action, p.motion, p.frame, p.foe as u16].into_iter().for_each(|n| add(n.into()));
+        }
+        [self.line.x, self.line.y].into_iter().for_each(|n| add(n.to_bits()));
+        h
     }
     /// The clock has run out.
     pub fn over(&self) -> bool {
@@ -749,9 +1011,9 @@ impl Fight {
         }
         let r = self.random(100);
         self.think[i] = [22, 8, 2][usize::from(self.rules.skill.min(2))] + (r % 13) as u8;
-        let (a, b) = (&self.players[i], &self.players[1 - i]);
+        let (a, b) = (&self.players[i], &self.players[self.players[i].foe]);
         let gap = a.pos.distance(b.pos);
-        let right = (b.pos - a.pos).dot(self.line) > 0.;
+        let right = ((b.pos - a.pos).dot(self.line) > 0.) != self.turned[i];
         let (toward, away) = if right { (button::RIGHT, button::LEFT) } else { (button::LEFT, button::RIGHT) };
         // (nobody sees an attack before its first ticks are over)
         let attacked = gap < 2.2 && b.frame > 8 && matches!(b.doing, Attack | JumpAttack);
@@ -809,7 +1071,7 @@ impl Fight {
 
     /// What a new action needs of the two: attacks go towards the other.
     fn ready(&mut self, i: usize) {
-        let toward = (self.players[1 - i].pos - self.players[i].pos).normalize_or(self.line);
+        let toward = (self.players[self.players[i].foe].pos - self.players[i].pos).normalize_or(self.line);
         let p = &mut self.players[i];
         p.face = toward;
     }
@@ -821,15 +1083,33 @@ impl Fight {
             for &[_, id] in script.1.iter().filter(|s| p.passes(s[0])) {
                 match id {
                     0..0x100 => self.cues.push(Cue::Common(id)),
-                    0x1000..0x2500 => self.cues.push(Cue::Voice(p.fighter, id & 0xff)),
+                    0x1000..0x2500 => self.cues.push(Cue::Voice(i, id & 0xff)),
                     _ => {}
                 }
             }
+            let now = |op: u16| script.of(op).filter(|o| p.passes(o.0)).map(|o| o.1).last();
+            if now(op::STRUCK).is_some() {
+                self.cues.push(Cue::Common(self.players[p.by].blow[usize::from(p.countered)]));
+            }
+            for (k, op) in op::CRY.into_iter().enumerate() {
+                if let Some(id) = now(op).and_then(|n| all[p.fighter].cries.get(3 * k + usize::from(n))) {
+                    self.cues.push(Cue::Voice(i, id & 0xff));
+                }
+            }
+            let floor = op::FLOOR.map(now);
+            let blow = op::SOUND.map(now);
             if script.of(op::SHAKE).any(|o| p.passes(o.0)) {
                 self.shake = SHAKE;
             }
             let still = script.of(op::STILL).filter(|o| p.passes(o.0)).map(|o| o.1).max();
-            self.players[i].still = still.unwrap_or(p.still);
+            let p = &mut self.players[i];
+            p.still = still.unwrap_or(p.still);
+            p.blow = [0, 1].map(|k| blow[k].unwrap_or(p.blow[k]));
+            for (kind, n) in floor.into_iter().enumerate() {
+                if let Some(n) = n {
+                    self.tread(i, kind, n);
+                }
+            }
         }
         let p = &mut self.players[i];
         let due: u16 = p.owed.iter().filter(|o| p.passes(o.1)).map(|o| o.0).sum();
@@ -838,6 +1118,13 @@ impl Fight {
             self.hurt(i, due);
             self.puff(hit(due), self.players[i].bones(all)[0].1);
         }
+    }
+
+    /// Player i steps on the floor (0) or falls on it (1), sound n.
+    fn tread(&mut self, i: usize, kind: usize, n: u16) {
+        let wet = self.ground.as_ref().is_some_and(|g| g.water(self.players[i].pos));
+        let list = FLOORS[kind][usize::from(wet)];
+        self.cues.push(Cue::Common(list[usize::from(n.clamp(1, 5)) - 1]));
     }
 
     fn puff(&mut self, kind: Fx, at: Vec3) {
@@ -881,56 +1168,94 @@ impl Fight {
         self.shake = SHAKE;
         if over {
             (p.rise, p.drift) = (0.06, stop.out * -0.055);
+            self.edge = (p.pos, stop.out);
             self.phase = Phase::Drop(i, 0);
+            self.camera.cut();
         } else {
             // (a glancing one hurts less)
             self.hurt(i, if hard < 0.6 * way.length() { 5 } else { 10 });
             self.puff(Fx::Land, at);
-            self.cues.push(Cue::Common(SLAMMED));
+        }
+    }
+
+    /// Player j goes after the one who fell: ends what they do, runs to the edge and leaps.
+    fn leap(&mut self, all: &[Fighter], j: usize) {
+        let (edge, out) = self.edge;
+        let p = &mut self.players[j];
+        if p.action == common::LEAP && p.doing == Jump {
+            return p.fly(all, PLAIN[0]);
+        }
+        // (a point outside: who stands at the edge still knows the way)
+        let way = (edge - out - p.pos).normalize_or(-out);
+        let from = p.pos;
+        p.read(0, true);
+        p.advance(all, way, false);
+        let mut near = (p.pos - edge).dot(out) < 1.;
+        if let Some(g) = &self.ground {
+            let (at, stop) = g.keep(from, p.pos);
+            (p.pos, p.floor) = (at, g.height(at));
+            near |= stop.is_some();
+        }
+        p.stood = p.pos;
+        let runs = p.doing == Step && p.action == common::RUN;
+        if p.doing == Free || (runs && near) {
+            p.act(all, Step, if near { common::LEAP } else { common::RUN });
+        }
+        if p.action == common::LEAP && p.frame >= LEAPS {
+            (p.doing, p.rise, p.drift) = (Jump, LEAP[0], way * LEAP[1]);
+        }
+        if matches!(p.action, common::RUN | common::LEAP) {
+            p.face = p.face.lerp(way, 0.25).normalize_or(way);
         }
     }
 
     fn space(&mut self, all: &[Fighter]) {
-        let [a, b] = &mut self.players;
-        let between = b.pos - a.pos;
+        let n = self.players.len();
         let tied = |p: &Player| matches!(p.doing, Throw | Thrown);
-        let over = (a.height - b.height).abs() > 0.8;
-        if !over && !tied(a) && !tied(b) && a.doing != Down && b.doing != Down {
-            let axis = between.normalize_or(self.line);
-            let push = (APART - between.length()).max(0.) * 0.5;
-            a.pos -= axis * push;
-            b.pos += axis * push;
+        for (i, j) in (0..n).flat_map(|i| (i + 1..n).map(move |j| (i, j))) {
+            let (a, b) = (&self.players[i], &self.players[j]);
+            let (mut p, mut q) = (a.pos, b.pos);
+            let over = (a.height - b.height).abs() > 0.8;
+            if !over && !tied(a) && !tied(b) && a.doing != Down && b.doing != Down {
+                let axis = (q - p).normalize_or(self.line);
+                let push = (APART - p.distance(q)).max(0.) * 0.5;
+                p -= axis * push;
+                q += axis * push;
+            }
+            // nobody leaves the picture or the ring; one held by another is moved with them
+            if n == 2 || (a.hp > 0 && b.hp > 0) {
+                let far = FAR[usize::from(n > 2)];
+                let axis = (q - p).normalize_or(self.line) * (p.distance(q) - far).max(0.) * 0.5;
+                p += axis;
+                q -= axis;
+            }
+            (self.players[i].pos, self.players[j].pos) = (p, q);
         }
-        // neither leaves the picture or the ring; one held by the other is moved with them
-        let axis = (b.pos - a.pos).normalize_or(self.line) * (a.pos.distance(b.pos) - FAR).max(0.) * 0.5;
-        a.pos += axis;
-        b.pos -= axis;
         let keep = |p: Vec2, from: Vec2| {
             self.ground.as_ref().map_or_else(|| (p.clamp_length_max(RADIUS), None), |g| g.keep(from, p))
         };
-        let back = |p: Vec2, from: Vec2| keep(p, from).0 - p;
-        let stops = [&*a, &*b].map(|p| keep(p.pos, p.stood).1.map(|s| (s, p.pos - p.stood)));
-        let (da, db) = (back(a.pos, a.stood), back(b.pos, b.stood));
-        if tied(a) && tied(b) {
-            let d = if da.length() > db.length() { da } else { db };
-            a.pos += d;
-            b.pos += d;
-            a.pos += back(a.pos, a.stood);
-            b.pos += back(b.pos, b.stood);
-        } else {
-            a.pos += da;
-            b.pos += db;
-        }
-        for p in [a, b] {
+        let kept: Vec<_> = self.players.iter().map(|p| keep(p.pos, p.stood)).collect();
+        let stops: Vec<_> = self.players.iter().zip(&kept).map(|(p, k)| k.1.map(|s| (s, p.pos - p.stood))).collect();
+        let back: Vec<_> = self.players.iter().zip(&kept).map(|(p, k)| k.0 - p.pos).collect();
+        let pairs: Vec<_> = self.players.iter().map(|p| tied(p) && tied(&self.players[p.foe])).collect();
+        for (i, p) in self.players.iter_mut().enumerate() {
+            p.pos += back[i];
+            if pairs[i] {
+                // (both by what the one of them needs who needs more)
+                let (first, other) = (back[i.min(p.foe)], back[i.max(p.foe)]);
+                p.pos += if first.length() > other.length() { first } else { other } - back[i];
+                p.pos = keep(p.pos, p.stood).0;
+            }
             p.stood = p.pos;
             p.floor = self.ground.as_ref().map_or(0., |g| g.height(p.pos));
         }
-        let between = self.players[1].pos - self.players[0].pos;
         // the picture turns with the players, but not round when one passes the other
+        let (a, b) = if n == 2 { (0, 1) } else { self.apart() };
+        let between = self.players[b].pos - self.players[a].pos;
         let now = between.normalize_or(self.line);
         let now = if now.dot(self.line) < 0. { -now } else { now };
-        if between.length() > 0.4 && !tied(&self.players[0]) {
-            self.line = self.line.lerp(now, 0.2).normalize_or(self.line);
+        if between.length() > 0.4 && !tied(&self.players[a]) {
+            self.line = self.line.lerp(now, if n == 2 { 0.2 } else { 0.03 }).normalize_or(self.line);
         }
         for (i, stop) in stops.into_iter().enumerate() {
             if let Some((stop, way)) = stop {
@@ -939,19 +1264,30 @@ impl Fight {
         }
     }
 
+    /// The two of those who still stand that are the farthest apart.
+    fn apart(&self) -> (usize, usize) {
+        let up: Vec<_> = (0..self.players.len()).filter(|&i| self.players[i].hp > 0).collect();
+        let pairs = up.iter().flat_map(|&i| up.iter().filter(move |&&j| j > i).map(move |&j| (i, j)));
+        let far = |p: &(usize, usize)| self.players[p.0].pos.distance(self.players[p.1].pos);
+        let last = up.first().copied().unwrap_or(0);
+        pairs.max_by(|a, b| far(a).total_cmp(&far(b))).unwrap_or((last, last))
+    }
+
+    /// By the one who hit them last.
     fn hurt(&mut self, j: usize, damage: u16) {
         let least = u16::from(self.mode == Mode::Practice);
         let b = &mut self.players[j];
         b.hp = b.hp.saturating_sub(damage).max(least);
         b.chain = 0;
         self.quiet = 0;
-        let a = &mut self.players[1 - j];
+        let by = self.players[j].by;
+        let a = &mut self.players[by];
         a.combo = if a.chain > 0 { a.combo.saturating_add(1) } else { 1 };
         a.chain = 50;
     }
 
-    /// Player i starts throw or hold `action`; the other suffers the action after it.
-    fn throw(&mut self, all: &[Fighter], i: usize, action: u16) -> bool {
+    /// Player i starts throw or hold `action`; player j suffers the action after it.
+    fn throw(&mut self, all: &[Fighter], i: usize, j: usize, action: u16) -> bool {
         let f = &all[self.players[i].fighter];
         let what = f.action(action);
         let list = if what.2 == state::HELD { &f.holds } else { &f.throws };
@@ -960,13 +1296,13 @@ impl Fight {
         if !f.has(what.0) || !f.has(victim) {
             return false;
         }
-        let scale = match self.players[1 - i].counter(all, self.players[i].face) {
+        let scale = match self.players[j].counter(all, self.players[i].face) {
             Counter::High => 1.5,
             Counter::Plain => 1.25,
             _ => 1.,
         };
-        let [a, b] = &mut self.players;
-        let (a, b) = if i == 0 { (a, b) } else { (b, a) };
+        let Ok([a, b]) = self.players.get_disjoint_mut([i, j]) else { return false };
+        (a.foe, b.foe, b.by) = (j, i, i);
         a.act(all, Throw, action);
         a.since = 0;
         // both motions are in the attacker's space
@@ -984,18 +1320,25 @@ impl Fight {
         let last = frames.last().copied().unwrap_or(f.length(victim).saturating_sub(1));
         let frames = frames.into_iter().chain(std::iter::repeat(last));
         b.owed = pair.damage.iter().map(|&d| scaled(d, scale)).zip(frames).collect();
-        self.think = [20; 2];
+        (self.think[i], self.think[j]) = (20, 20);
         true
     }
 
     fn contact(&mut self, all: &[Fighter]) -> Event {
         let mut event = Event::None;
         let before = self.players.clone();
-        for i in 0..2 {
-            let (a, b) = (&before[i], &before[1 - i]);
+        let tied = |p: &Player| matches!(p.doing, Throw | Thrown);
+        for (i, j) in (0..before.len()).flat_map(|i| self.enemies(i).map(move |j| (i, j))).collect::<Vec<_>>() {
+            let (a, b) = (&before[i], &before[j]);
             let f = &all[a.fighter];
-            if self.players[i].doing != a.doing {
-                continue; // caught by the other just now
+            let now = &self.players[i];
+            // (caught by another just now, or done with the one before; or that one is caught)
+            if now.doing != a.doing || now.struck != a.struck || (tied(&self.players[j]) && !tied(b)) {
+                continue;
+            }
+            // (who is beaten while others fight on is left alone)
+            if b.hp == 0 && before.len() > 2 {
+                continue;
             }
             let gap = a.pos.distance(b.pos);
             match a.doing {
@@ -1012,7 +1355,7 @@ impl Fight {
                     if a.struck >> k & 1 == 0
                         && let Some(at) = touch(all, a, b, usize::from(h[2]))
                     {
-                        event = self.strike(all, 1 - i, a, b, at, 1 << k, event);
+                        event = self.strike(all, [i, j], a, b, at, 1 << k, event);
                     }
                 }
                 Grab => {
@@ -1034,9 +1377,9 @@ impl Fight {
                             .filter(|&n| n < 0xfff0 && f.action(n).2 == state::THROW);
                         self.players[i].struck = 1;
                         if let Some(n) = act
-                            && self.throw(all, i, n)
+                            && self.throw(all, i, j, n)
                         {
-                            event = Event::Hit(1 - i);
+                            event = Event::Hit(j);
                         }
                     }
                 }
@@ -1054,13 +1397,13 @@ impl Fight {
                         let (turn, hips) = b.bones(all)[2];
                         let up = (turn * Vec3::Z).y > 0.;
                         let act = s.victim[usize::from(!up)];
-                        self.hurt(1 - i, s.damage.iter().sum());
-                        self.cues.push(Cue::Common(STRUCK));
+                        self.players[j].by = i;
+                        self.hurt(j, s.damage.iter().sum());
                         self.puff(Fx::Hit(1), hips);
                         if act != NONE && g.has(g.action(act).0) {
-                            self.players[1 - i].act(all, Down, act);
+                            self.players[j].act(all, Down, act);
                         }
-                        event = Event::Hit(1 - i);
+                        event = Event::Hit(j);
                     }
                 }
                 _ => {}
@@ -1070,11 +1413,21 @@ impl Fight {
         event
     }
 
-    /// Attack of `a` on `b` (both as they were), player j, at `at`.
+    /// Attack of `a` on `b` (both as they were), players i and j, at `at`.
     #[allow(clippy::too_many_arguments)]
-    fn strike(&mut self, all: &[Fighter], j: usize, a: &Player, b: &Player, at: Vec3, bit: u32, none: Event) -> Event {
+    fn strike(
+        &mut self,
+        all: &[Fighter],
+        [i, j]: [usize; 2],
+        a: &Player,
+        b: &Player,
+        at: Vec3,
+        bit: u32,
+        none: Event,
+    ) -> Event {
         let (f, g) = (&all[a.fighter], &all[b.fighter]);
         let Some(attack) = f.attack(a.action) else { return none };
+        self.players[j].by = i;
         let behind = usize::from(a.face.dot(b.face) > 0.3);
         // a hold that is for this kind of attack
         if b.doing == Hold
@@ -1087,9 +1440,9 @@ impl Fight {
             && let Some(n) = caught(g, b.action, attack.hold)
         {
             self.players[j].face = -a.face;
-            if self.throw(all, j, n) {
+            if self.throw(all, j, i, n) {
                 self.word = Some(("HOLD", 60, j));
-                return Event::Hit(1 - j);
+                return Event::Hit(i);
             }
         }
         let reaction = |k: usize| g.reaction(*attack.reactions.get(k)?);
@@ -1103,9 +1456,9 @@ impl Fight {
             if let Some(r) = reaction(k).filter(|r| r.1 == state::GUARD) {
                 let p = &mut self.players[j];
                 p.react(all, Blocked, r, Some(busy(0)));
-                (p.low, p.face) = (low, -a.face);
+                (p.low, p.face, p.countered) = (low, -a.face, false);
                 self.puff(Fx::Guard, at);
-                self.players[1 - j].struck |= bit;
+                self.players[i].struck |= bit;
                 return none;
             }
         }
@@ -1118,9 +1471,9 @@ impl Fight {
             behind + if low { react::CROUCH } else { react::STAND } + if counter { react::COUNTER } else { 0 }
         };
         let Some(mut r) = reaction(first) else { return none };
-        self.players[1 - j].struck |= bit;
+        self.players[i].struck |= bit;
         if counter {
-            self.word = Some((if kind == Counter::Plain { "COUNTER" } else { "HI COUNTER" }, 60, 1 - j));
+            self.word = Some((if kind == Counter::Plain { "COUNTER" } else { "HI COUNTER" }, 60, i));
         }
         let scale = match (air, kind) {
             (true, _) if b.juggled > 0 => match b.began {
@@ -1154,8 +1507,7 @@ impl Fight {
         };
         let damage = scaled(attack.damage, scale);
         self.hurt(j, damage);
-        let sound = |k: usize| f.script(a.motion)?.of(op::SOUND[k]).last();
-        self.cues.push(Cue::Common(sound(counter.into()).or_else(|| sound(0)).map_or(STRUCK, |o| o.1)));
+        self.players[j].countered = counter;
         // the last blow throws off the feet, and too many in one stun
         let falls = |r: &Reaction| r.3 != 255 || g.root(r.0, g.length(r.0) - 1).y < LOW;
         let (sum, high) = b.stun.map_or((0, kind == Counter::High), |s| (s.0, s.1));
@@ -1202,14 +1554,15 @@ impl Fight {
         self.puff(hit(damage), at);
         // some go on by themselves when they hit
         if attack.next != NONE && f.has(f.action(attack.next).0) {
-            self.players[1 - j].start(all, attack.next);
+            self.players[i].start(all, attack.next);
         }
         Event::Hit(j)
     }
 
     fn next_round(&mut self) {
-        let mut next = Self::new(self.mode, [self.players[0].fighter, self.players[1].fighter], self.rules);
-        next.wins = self.wins;
+        let ids: Vec<_> = self.players.iter().map(|p| p.fighter).collect();
+        let mut next = Self::new(self.mode, &ids, self.rules);
+        (next.wins, next.com) = (self.wins, self.com);
         next.round = self.round.saturating_add(1);
         next.seed = self.seed;
         let ground = self.ground.take();
@@ -1219,17 +1572,27 @@ impl Fight {
         }
     }
 
-    /// After `Event::Drop`: the one who fell lies in the arena below, the other comes after them.
+    /// After `Event::Drop`: the one who fell lies in the arena below, the others come after them.
     pub fn land(&mut self, all: &[Fighter], g: Rc<Ground>, damage: u16) {
         let Phase::Drop(i, _) = self.phase else { return };
         self.phase = Phase::Play;
         let line = g.line;
-        for (k, along, height) in [(i, 0., 2.2), (1 - i, 1.9, 4.)] {
+        // (round the one who fell)
+        let (after, mut ways) = (self.after(i), [0., 0.9, -0.9].into_iter());
+        let mut order: Vec<_> = (0..self.players.len()).collect();
+        order.sort_by_key(|&k| k != after);
+        for k in order {
             let p = &mut self.players[k];
-            p.pos = g.keep(g.start, g.start + line * along).0;
+            if k != i && p.hp == 0 {
+                p.gone = true;
+                continue;
+            }
+            let way = if k == i { -line } else { Vec2::from_angle(ways.next().unwrap_or(0.)).rotate(line) };
+            let (along, height) = if k == i { (0., 4.5) } else { (1.9, 9.) };
+            p.pos = g.keep(g.start, g.start + way * along).0;
             (p.stood, p.floor) = (p.pos, g.height(p.pos));
-            (p.rise, p.drift, p.pull) = (0., Vec2::ZERO, PLAIN);
-            p.face = if k == i { line } else { -line };
+            (p.rise, p.drift, p.pull) = (-0.15, Vec2::ZERO, PLAIN);
+            p.face = -way;
             if k == i {
                 if let Some(r) = all[p.fighter].reaction(common::FELL).filter(|r| all[p.fighter].has(r.0)) {
                     p.react(all, Fall, r, None);
@@ -1237,9 +1600,10 @@ impl Fight {
                 // (nobody is beaten by a fall)
                 p.hp = p.hp.saturating_sub(damage).max(1);
             } else {
-                p.act(all, Jump, common::JUMP[1]);
-                p.frame = all[p.fighter].length(p.motion) / 2;
-                p.heard = p.frame.into();
+                // (in the air, their cry done)
+                p.act(all, Jump, common::LEAP);
+                p.frame = 63;
+                p.heard = 63;
             }
             (p.was, p.height) = (None, height);
         }
@@ -1248,45 +1612,59 @@ impl Fight {
         self.camera.cut();
         self.ground = Some(g);
     }
-    /// How dark the picture is on the way down.
-    pub fn dark(&self) -> f32 {
-        if let Phase::Drop(_, n) = self.phase { ((f32::from(n) - 45.) / 20.).clamp(0., 1.) } else { 0. }
+    /// Who leaps first after player i: who threw them down, if they still stand.
+    fn after(&self, i: usize) -> usize {
+        let by = self.players[i].by;
+        let up = |j: usize| j != i && self.players[j].hp > 0;
+        if up(by) { by } else { (0..self.players.len()).find(|&j| up(j)).unwrap_or(by) }
     }
-
+    /// How far player j is over the edge (1: clear of it).
+    fn past(&self, j: usize) -> f32 {
+        ((self.edge.0 - self.players[j].pos).dot(self.edge.1) / 1.5).clamp(0., 1.)
+    }
     /// The camera's next tick.
     fn film(&mut self, all: &[Fighter]) {
         let ground = self.ground.as_deref();
-        let [a, b] = &self.players;
-        let mid = (a.pos + b.pos) * 0.5;
+        // (among more than two, those who still stand)
+        let few = self.players.len() == 2;
+        let shown: Vec<_> = self.players.iter().filter(|p| few || p.hp > 0).collect();
+        let (a, b) = if few { (0, 1) } else { self.apart() };
+        let mid = (self.players[a].pos + self.players[b].pos) * 0.5;
         let floor = ground.map_or(0., |g| g.height(mid));
         let head = |p: &Player| p.bones(all)[1].1.y;
         let mut s = Shot {
-            at: [a.pos, b.pos],
+            mid,
+            at: shown.iter().map(|p| p.pos).collect(),
             line: self.line,
             floor,
-            top: head(a).max(head(b)) - floor,
+            // (who leaps down comes into the picture from above)
+            top: shown.iter().map(|p| if p.action == common::LEAP { 0. } else { head(p) - floor }).fold(1.7, f32::max),
             turn: 0.,
             zoom: 1.,
             high: 0.,
         };
+        if let Phase::Drop(i, _) = self.phase {
+            let after = self.after(i);
+            let p = &self.players[after];
+            let above = Vec3::new(p.pos.x, p.floor + p.height, p.pos.y);
+            let (edge, out) = self.edge;
+            let way = (edge - out * 6. - p.pos).normalize_or(-out);
+            let past = self.past(after);
+            self.camera.over(above, p.floor, way, self.players[i].bones(all)[2].1, past, ground);
+            return;
+        }
         match self.phase {
             // comes down to them
             Phase::Ready(n) => {
                 let far = 0.5 - 0.5 * (std::f32::consts::PI * f32::from(n) / f32::from(READY)).cos();
                 (s.turn, s.zoom, s.high) = (0.8 * far, 1. + 0.6 * far, 1.2 * far);
             }
-            // stays at the edge and looks after who falls
-            Phase::Drop(i, n) if n > 0 => {
-                let p = &self.players[i];
-                let hips = p.bones(all)[2].1;
-                self.camera.target += (hips - self.camera.target) * 0.2;
-                return;
-            }
             Phase::Result(n) if n >= 50 => {
-                if let Some(w) = self.winner().map(|i| &self.players[i]).filter(|p| p.doing == Win) {
+                let won = self.winner();
+                if let Some(w) = self.players.iter().find(|p| Some(p.team) == won && p.doing == Win) {
                     // in front of the winner, a little to the side
                     let from = w.face.perp();
-                    (s.at, s.line, s.turn, s.zoom) = ([w.pos; 2], -from, 0.35, 0.75);
+                    (s.mid, s.at, s.line, s.turn, s.zoom) = (w.pos, vec![w.pos], -from, 0.35, 0.75);
                     s.floor = w.floor;
                     s.top = head(w) - w.floor;
                     if w.frame == 0 {
@@ -1295,18 +1673,27 @@ impl Fight {
                 }
             }
             Phase::Result(_) => (s.zoom, s.high) = (0.8, -0.35),
-            _ if a.doing == Throw || b.doing == Throw => (s.turn, s.zoom) = (0.5, 0.85),
+            _ if few && self.players.iter().any(|p| p.doing == Throw) => (s.turn, s.zoom) = (0.5, 0.85),
             _ => {}
         }
         self.camera.follow(&s, ground);
+        if s.line == self.line && self.camera.swap() {
+            self.line = -self.line;
+            self.turned = self.turned.map(|t| !t);
+        }
     }
 
     /// Into the arena, where its fights start.
     pub fn stand(&mut self, g: Rc<Ground>) {
         self.line = g.line;
-        for (p, side) in self.players.iter_mut().zip([-1., 1.]) {
-            p.pos = g.start + g.line * side;
-            p.face = g.line * -side;
+        let n = self.players.len();
+        for (i, p) in self.players.iter_mut().enumerate() {
+            let place = self.mode.place(i, n, g.line);
+            p.pos = if n == 2 { g.start + place } else { g.keep(g.start, g.start + place).0 };
+            p.face = if n == 2 || self.mode == Mode::Free { -place.normalize_or(g.line) } else { g.line };
+            if self.mode == Mode::Teams && i % 2 == 1 {
+                p.face = -g.line;
+            }
             p.stood = p.pos;
             p.floor = g.height(p.pos);
         }
@@ -1333,6 +1720,10 @@ impl Fight {
             return Event::None;
         }
         let event = self.step(all, input);
+        let heads: Vec<_> = self.players.iter().map(|p| p.bones(all)[1].1 + Vec3::Y * 0.1).collect();
+        for p in &mut self.players {
+            p.look(all, heads[p.foe]);
+        }
         self.film(all);
         event
     }
@@ -1392,65 +1783,71 @@ impl Fight {
                         return Event::Leave;
                     }
                 }
-                let ko = self.players.iter().filter(|p| p.hp == 0).count();
+                let left = self.left();
                 let alone = self.mode == Mode::Solo || self.mode.ladder();
                 match (n, self.winner()) {
-                    (0, _) => self.cues.push(Cue::Line([line::TIME, line::KO, line::DOUBLE][ko])),
-                    (90, None) if ko == 0 => self.cues.push(Cue::Line(line::DRAW)),
+                    (0, _) => self.cues.push(Cue::Line([line::DOUBLE, line::KO, line::TIME][left.min(2)])),
+                    (90, None) if left > 1 => self.cues.push(Cue::Line(line::DRAW)),
                     (90, Some(1)) if alone && self.finished() => self.cues.push(Cue::Line(line::LOSE)),
                     (90, Some(_)) if self.finished() => self.cues.push(Cue::Line(line::WINNER)),
                     _ => {}
                 }
-                if n >= 50
-                    && let Some(i) = self.winner()
-                    && self.players[i].doing == Free
-                {
-                    let f = &all[self.players[i].fighter];
+                let won = self.winner().filter(|_| n >= 50);
+                for p in self.players.iter_mut().filter(|p| Some(p.team) == won && p.doing == Free && p.hp > 0) {
+                    let f = &all[p.fighter];
                     let pose = f.first(25, state::TAUNT).filter(|&a| f.has(f.action(a).0));
-                    self.players[i].act(all, Win, pose.unwrap_or(common::STANCE));
+                    p.act(all, Win, pose.unwrap_or(common::STANCE));
                 }
                 false
             }
             Phase::Play => true,
             Phase::Drop(i, n) => {
-                let p = &mut self.players[i];
-                p.pos += p.drift;
-                p.height += p.rise;
-                p.rise -= p.pull[0];
-                p.frame = (p.frame + 1).min(all[p.fighter].length(p.motion) - 1);
-                p.fresh = (p.fresh + 1).min(BLEND);
+                self.players[i].fly(all, DEEP);
                 self.script(all, i);
-                let toward = (self.players[i].pos - self.players[1 - i].pos).normalize_or(self.line);
-                self.players[1 - i].read(0, true);
-                self.players[1 - i].advance(all, toward, false);
+                for j in (0..self.players.len()).filter(|&j| j != i) {
+                    if self.players[j].hp > 0 {
+                        self.leap(all, j);
+                        self.script(all, j);
+                    }
+                }
                 self.phase = Phase::Drop(i, n + 1);
-                return if n >= 66 { Event::Drop } else { Event::None };
+                let after = self.after(i);
+                // the picture cuts to the arena below in the middle of the fall (at last also if the other does not come)
+                // shortcut: Azuchi's walls do not break, so there it cuts before one goes through; until they do
+                let shut = self.ground.as_ref().and_then(|g| g.falls.as_ref()).is_some_and(|f| f.to[0] == "jc3");
+                let gone = self.players[after].height < -2. || (shut && self.past(after) > 0.) || n > 240;
+                return if gone { Event::Drop } else { Event::None };
             }
         };
-        let mut pads = [input.pads[0], input.pads[1]];
-        if !playing {
-            pads = [0; 2];
+        self.aim();
+        let count = self.players.len();
+        let mut pads = [0; 4];
+        let mut given = input.pads.into_iter();
+        for i in 0..if playing { count } else { 0 } {
+            pads[i] = match self.players[i].hp {
+                _ if !self.com[i] => given.next().filter(|_| i == 0 || self.mode != Mode::Practice).unwrap_or(0),
+                0 if count > 2 => 0,
+                _ => self.ai(all, i),
+            };
         }
-        if playing {
-            if matches!(self.mode, Mode::Demo | Mode::Watch) {
-                pads[0] = self.ai(all, 0);
-            }
-            match self.mode {
-                Mode::Practice => pads[1] = 0,
-                Mode::Versus => {}
-                _ => pads[1] = self.ai(all, 1),
-            }
-        }
-        let between = self.players[1].pos - self.players[0].pos;
-        let toward = between.normalize_or(self.line);
-        let ways = [toward, -toward];
-        for i in 0..2 {
-            let right = ways[i].dot(self.line) > 0.;
+        let between: Vec<_> = self.players.iter().map(|p| self.players[p.foe].pos - p.pos).collect();
+        let ways: Vec<_> = (0..count)
+            .map(|i| between[i].normalize_or(if i.is_multiple_of(2) { self.line } else { -self.line }))
+            .collect();
+        for i in 0..count {
+            // (who holds a direction while the camera changes sides goes on the same way)
+            self.turned[i] &= pads[i] & (button::LEFT | button::RIGHT) != 0;
+            let right = (ways[i].dot(self.line) > 0.) != self.turned[i];
+            self.players[i].right = ways[i].dot(self.line) > 0.;
             self.players[i].read(pads[i], right);
         }
-        for i in 0..2 {
-            let b = &self.players[1 - i];
-            let danger = between.length() < 2.4 && matches!(b.doing, Attack | JumpAttack);
+        for i in 0..count {
+            let j = self.players[i].foe;
+            let b = &self.players[j];
+            let gap = between[i].length();
+            let comes =
+                |q: &Player| q.pos.distance(self.players[i].pos) < 2.4 && matches!(q.doing, Attack | JumpAttack);
+            let danger = self.enemies(i).any(|j| comes(&self.players[j]));
             let foe = &all[b.fighter];
             let a = &self.players[i];
             let f = &all[a.fighter];
@@ -1474,7 +1871,7 @@ impl Fight {
                 state: f.action(a.action).2,
                 crouching: a.crouching(),
                 guarding: a.guarding() && a.ring.held() & F != 0 && a.ring.press(0).is_none(),
-                gap: between.length(),
+                gap,
                 foe: b.action,
                 foe_frame: b.frame as i16,
                 foe_state: foe.action(b.action).2,
@@ -1487,8 +1884,8 @@ impl Fight {
             {
                 if f.action(n).2 == state::THROW {
                     // the next part of a throw, or one for somebody who lies
-                    if (ended && b.doing == Thrown) || (!ended && b.doing == Down && between.length() < REACH) {
-                        self.throw(all, i, n);
+                    if (ended && b.doing == Thrown) || (!ended && b.doing == Down && gap < REACH) {
+                        self.throw(all, i, j, n);
                     }
                 } else if a.doing != Throw {
                     self.players[i].start(all, n);
@@ -1497,6 +1894,10 @@ impl Fight {
             }
             let p = &mut self.players[i];
             let (was, fast) = (p.doing, p.rise);
+            // (on the floor before the motion is: it sounds now)
+            let script = p.from(all).script(p.motion);
+            let thud = script.and_then(|s| s.of(op::FLOOR[1]).filter(|o| o.0 > 0).last());
+            let thud = thud.map_or(Some(2), |o| (i32::from(o.0) > p.heard).then_some(o.1));
             p.advance(all, ways[i], danger);
             let dust = match (was, p.doing) {
                 (Fall, Down | Hit) => Some(Fx::Body),
@@ -1504,6 +1905,9 @@ impl Fight {
                 (_, Step) if p.frame == 4 => Some(Fx::Step),
                 _ => None,
             };
+            if let (Fall, Down, Some(n)) = (was, p.doing, thud) {
+                self.tread(i, 1, n);
+            }
             if let Some(kind) = dust {
                 self.dust(i, kind);
                 if fast < -0.11 {
@@ -1515,6 +1919,10 @@ impl Fight {
             if p.chain == 0 {
                 p.combo = 0;
             }
+            // (and does not get up while the others fight on)
+            if count > 2 && p.hp == 0 && p.doing == Free {
+                p.turn_into(all, Down, common::LIE);
+            }
             self.script(all, i);
         }
         if !playing {
@@ -1522,6 +1930,10 @@ impl Fight {
             return Event::None;
         }
         let event = self.contact(all);
+        // (what a hit starts is heard at once)
+        for i in 0..count {
+            self.script(all, i);
+        }
         // (the raid's fire)
         if self.mode != Mode::Practice
             && self.ground.as_ref().is_some_and(|g| g.drain > 0 && self.ticks.is_multiple_of(g.drain))
@@ -1535,7 +1947,7 @@ impl Fight {
             }
         } else {
             self.time = self.time.saturating_sub(1);
-            if self.over() || self.players.iter().any(|p| p.hp == 0) {
+            if self.over() || self.left() < 2 {
                 self.phase = Phase::Result(0);
                 if let Some(i) = self.winner() {
                     self.wins[i] += 1;
