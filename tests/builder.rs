@@ -72,7 +72,7 @@ fn verify(path: &Path, music: bool) -> Result<()> {
     assert_eq!(index["pack"], GAME.id);
     assert_eq!(index["format"], ok_doa3_converter::pack::FORMAT);
     assert_eq!(index["source"]["release"], "USA");
-    for (key, count) in [("arenas", 21), ("fighters", 18), ("music", if music { 25 } else { 0 })] {
+    for (key, count) in [("arenas", 26), ("fighters", 18), ("music", if music { 25 } else { 0 })] {
         assert_eq!(index[key].as_array().unwrap().len(), count, "{key}");
     }
     let mut paths = HashSet::new();

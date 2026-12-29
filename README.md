@@ -16,8 +16,16 @@ It takes about 1 GB; without the music (`--help` tells how to leave it out), abo
 
 ## The game
 
-An alpha: a game of its own with the disc's moves, not a port of DOA3's engine. All 18 fighters with their 68 costumes, 21
-arenas, the disc's music and sounds. VS CPU, VS PLAYER, PRACTICE, ARCADE (eight fights), and a gallery of every motion.
+An alpha: a game of its own with the disc's moves, not a port of DOA3's engine. All 18 fighters with their 68 costumes, 26
+arenas (a blow over an edge leads down to the next), the disc's music and sounds.
+
+The menus are DOA3's own, with the disc's pictures at its places: title, mode, character and stage select, the bars and
+the announcer's words, the pause.
+
+- **Story**: eight fights, Genra last. **Time Attack**: the same against the clock. **Survival**: one life for all.
+- **Versus**: against the computer or, with J on the second choice, a second player. **Watch**. **Sparring**.
+- **Options**: difficulty, match point, life gauge, round time; and a gallery of every motion.
+- **Tag Battle**, **Team Battle** and **Theater** are locked: they are not made yet.
 
 | | Keyboard |
 | --- | --- |
@@ -33,14 +41,19 @@ Strings, command throws and special moves are the disc's own commands.
 
 ## From the disc, and not
 
-- **From the disc**: each command and its motion; when a blow hits, with which limb, for how much, at which height, and what
-  it does to the one hit, also in a counter, in the air or crouching; throws and holds with both sides' motions; the moves'
-  own sounds and voices; each arena's floor, walls and starting place.
-- **Estimated**: the life total, how long after a blow the next may start, jumps and falls, when a throw hurts, the camera,
-  the computer's play, and which of the common sounds are for hits, guards and falls.
-- **Left out**: falls from one part of a stage to the next, and with them the two places one only falls into (Lorelei's
-  inside, Lost World's river); danger zones and breaking walls; tag battles; the scenes at wins; the swing of hair and
-  clothes; spray, sparks and lens flares.
+- **From the disc**: each command and its motion; when a blow hits, with which limb, for how much, at which height, and
+  what it does to the one hit, also in a counter, in the air or crouching; how high and far it throws them, by their
+  weight; how long hits and guards last, critical stuns, when strings go on and when holds catch; throws and holds with
+  both sides' motions and the moment they hurt; the sounds of moves, hits and voices, the announcer, each fighter's
+  song; the data that hair and clothes swing with; the menus' pictures, letters, texts and most of their places, the
+  profiles; how each cloth, metal and skin shines, and the pictures that slide over silk and metal; each arena's floor,
+  walls, edges, lights, fog, spray and sparks, and what lies below it.
+- **Our own**: the camera, the rules between blows, the flashes, dust and shakes (with the disc's pictures), the slow
+  last blow, the mirroring floors, the finer textures of the fighters, the light on skin and from behind, the darker
+  corners, the computer's play, the options' steps, and how the stage select is laid out.
+- **Estimated**: how early a button may be pressed, jump speeds, how long one lies, and where one lands after a fall.
+- **Left out**: breaking walls and other things that break, electric and exploding walls, tag and team battles, the
+  story's scenes and movies, the scenes at wins, lens flares, and the largest moving things of some stages.
 
 ## The project
 

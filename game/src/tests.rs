@@ -45,22 +45,33 @@ fn commands_are_matched_back_in_time() {
     assert_eq!(ring(&[(0, 5), (F, 1), (F | P, 2)]).press(8), Some((1, F | P)));
 }
 
-#[test]
-fn every_fighter_has_a_song() {
-    assert_eq!(SONGS.iter().collect::<std::collections::HashSet<_>>().len(), SONGS.len());
-}
-
 /// The rest needs a real pak: every arena and costume, and matches of all.
 #[test]
 fn a_real_pak() -> Result<()> {
     let Some(path) = std::env::var_os("OK_DOA3_PAK") else { return Ok(()) };
     let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(path)?))?;
+    let (mut meshes, mut materials) = (HashMap::new(), std::collections::HashSet::new());
     sdk::set_handler(move |call| match call {
         Call::FileSize(name) => postcard::to_allocvec(&pak.size(name)?).ok(),
         Call::FileRead { path, from, len } => pak.read_part(path, from, len).ok(),
-        Call::MeshMove { vertices, .. } | Call::Mesh { vertices, .. } => {
-            assert!(vertices.as_chunks::<4>().0.iter().all(|v| f32::from_le_bytes(*v).is_finite()));
+        // (as strict as the engine)
+        Call::Material { id, size: [0, _], .. } => materials.remove(&id).then(Vec::new).or(Some(vec![])),
+        Call::Mesh { id, indices: [], .. } => {
+            meshes.remove(&id);
             Some(vec![])
+        }
+        Call::Material { id, size, rgba, .. } => {
+            materials.insert(id);
+            (rgba.len() == (size[0] * size[1] * 4) as usize).then(Vec::new)
+        }
+        Call::Mesh { id, material, moves, vertices, indices, .. } => {
+            assert!(indices.len().is_multiple_of(12), "{id:x}: {} indices", indices.len());
+            meshes.insert(id, moves.then_some(vertices.len()));
+            materials.contains(&material).then(Vec::new)
+        }
+        Call::MeshMove { id, vertices } => {
+            assert!(vertices.as_chunks::<4>().0.iter().all(|v| f32::from_le_bytes(*v).is_finite()));
+            (meshes.get(&id) == Some(&Some(vertices.len()))).then(Vec::new)
         }
         Call::SoundFile(sdk::SoundFile { path, .. }) => {
             assert!(pak.size(path).is_some());
@@ -72,18 +83,25 @@ fn a_real_pak() -> Result<()> {
     let mut app = Player::open()?;
     let quick = std::env::var_os("OK_DOA3_QUICK").is_some();
     if !quick {
-        app.session.go(Page::Stage);
+        app.session.go(Page::Battle);
         for i in 0..app.data.arenas.len() {
             app.session.arena = i;
             app.session.time = 37;
             let meshes = app.view.draw(&app.data, &app.session, 1.7)?.meshes.len();
             assert!(meshes > 0, "arena {i}");
-            eprintln!("{}: {meshes} meshes", app.data.arenas[i].name);
+            let start = std::time::Instant::now();
+            for t in 0..30 {
+                app.session.time = 40 + t;
+                app.view.draw(&app.data, &app.session, 1.7)?;
+            }
+            let each = start.elapsed().as_secs_f32() * 1000. / 30.;
+            eprintln!("{}: {meshes} meshes, {each:.2} ms", app.data.arenas[i].name);
         }
     }
     let count = app.data.fighters.len();
     let mut seen: HashMap<Doing, usize> = HashMap::new();
-    let (mut hits, mut moves) = (0, std::collections::HashSet::new());
+    let (mut hits, mut drops, mut slams) = (0, 0, 0);
+    let mut moves = std::collections::HashSet::new();
     let (mut words, mut ticks) = (HashMap::new(), 0u32);
     for id in 0..count {
         if !quick {
@@ -97,28 +115,37 @@ fn a_real_pak() -> Result<()> {
         for (i, a) in all[id].actions.iter().enumerate() {
             assert!(a.2 > 16 || a.2 == 0 || a.2 == 13 || all[id].has(a.0), "{} {i:x} has no motion", all[id].name);
         }
-        let mut f = Fight::new(Mode::Demo, [id, (id + 1) % count]);
-        let arena = &app.data.arenas[id % app.data.arenas.len()].floor;
-        let ground = std::rc::Rc::new(ground::Ground::load(arena)?);
-        f.stand(ground.clone());
+        let mut f = Fight::new(Mode::Demo, [id, (id + 1) % count], Rules::default());
+        let mut arena = &app.data.arenas[id % app.data.arenas.len()];
+        f.stand(arena.ground()?);
         for tick in 0..60_000 {
             assert!(tick < 50_000, "{id} never ends");
             let from = [0, 1].map(|i| f.players[i].pos);
             let event = f.tick(all, &Input::default());
-            for (p, from) in f.players.iter().zip(from).filter(|_| !matches!(f.phase, Phase::Ready(_))) {
+            let ground = f.ground.clone().context("no ground")?;
+            let inside = !matches!(f.phase, Phase::Ready(_) | Phase::Drop(..));
+            for (p, from) in f.players.iter().zip(from).filter(|_| inside) {
                 assert_eq!(ground.free(from, p.pos), 1., "{id} goes through a wall at {}", p.pos);
             }
+            assert!(f.camera.eye.is_finite() && f.camera.target.is_finite());
             match event {
+                Event::Drop => {
+                    let falls = arena.falls.as_ref().context("nothing below")?;
+                    arena = app.data.arenas.iter().find(|a| a.id == falls.to[0]).context("no arena")?;
+                    f.land(all, arena.ground()?, falls.damage);
+                    drops += 1;
+                }
                 Event::Leave => break,
                 Event::Hit(_) => hits += 1,
                 _ => {}
             }
             ticks += 1;
-            if let Some((w, 60)) = f.word {
+            slams += f.cues.iter().filter(|c| **c == Cue::Common(5)).count();
+            if let Some((w, 60, _)) = f.word {
                 *words.entry(w).or_insert(0) += 1;
             }
             for p in &f.players {
-                assert!((0. ..3.).contains(&p.height), "{id} {}", p.height);
+                assert!((-9. ..4.5).contains(&p.height), "{id} {}", p.height);
                 let bones = p.seen(all);
                 assert!(bones.iter().all(|b| b.1.is_finite() && b.0.is_finite()));
                 *seen.entry(p.doing).or_default() += 1;
@@ -127,7 +154,7 @@ fn a_real_pak() -> Result<()> {
         }
         assert!(f.finished());
     }
-    eprintln!("{ticks} ticks, {hits} hits, {} different motions, {words:?}", moves.len());
+    eprintln!("{ticks} ticks, {hits} hits, {slams} slams, {drops} drops, {} different motions, {words:?}", moves.len());
     eprintln!("{seen:?}");
     for f in &app.data.fighters {
         assert!(f.grab().is_some(), "{} has no plain throw", f.name);
@@ -139,7 +166,7 @@ fn a_real_pak() -> Result<()> {
     let all = &app.data.fighters;
     for id in 0..all.len() - 1 {
         for (way, kinds) in [(button::UP, [0, 1]), (0, [2, 3]), (button::DOWN, [4, 5])] {
-            let mut f = Fight::new(Mode::Practice, [id, 0]);
+            let mut f = Fight::new(Mode::Practice, [id, 0], Rules::default());
             for n in 0..140 {
                 let pad = if n > 130 { button::LEFT | way | 4 } else { 0 };
                 f.tick(all, &Input { pads: [pad, 0, 0, 0], ..Default::default() });
@@ -153,7 +180,7 @@ fn a_real_pak() -> Result<()> {
     }
     // practice heals, and losing the focus stops the game
     let all = &app.data.fighters;
-    let mut f = Fight::new(Mode::Practice, [0, 0]);
+    let mut f = Fight::new(Mode::Practice, [0, 0], Rules::default());
     let press = |f: &mut Fight, n: u32, pad: u16| {
         for _ in 0..n {
             f.tick(all, &Input { pads: [pad, 0, 0, 0], ..Default::default() });
@@ -173,20 +200,71 @@ fn a_real_pak() -> Result<()> {
     let ticks = f.ticks;
     press(&mut f, 9, 0);
     assert_eq!(f.ticks, ticks);
+    // (the pause's first line goes on)
     f.tick(all, &key(Key::Start));
     press(&mut f, 160, 0);
     assert_eq!(f.players[1].hp, LIFE);
-    // the ladder ends
-    app.session.picks[0] = Pick::default();
-    app.session.bout = 0;
-    app.session.start(&app.data, Mode::Arcade);
-    for _ in 0..LADDER {
-        assert!(app.session.picks[1].id != 0);
-        let f = app.session.game.as_mut().context("no fight")?;
-        f.phase = Phase::Result(60);
-        f.wins = [2, 0];
-        app.session.tick(&app.data, &key(Key::Start));
+    // the menus lead to every mode, and each ladder ends
+    let press = |app: &mut Player, keys: &[Key]| -> Result<()> {
+        for &k in keys {
+            app.session.tick(&app.data, &key(k));
+            app.draw([1280., 720.])?;
+        }
+        Ok(())
+    };
+    app.session = Session::default();
+    app.session.go(Page::Title);
+    for (i, (mode, _)) in MENU.iter().enumerate() {
+        press(&mut app, &[Key::Start])?;
+        assert_eq!((app.session.page, app.session.cursor), (Page::Menu, i));
+        press(&mut app, &[Key::Start])?;
+        match mode {
+            None if i == OPTIONS => {
+                assert_eq!(app.session.page, Page::Options);
+                press(&mut app, &[Key::Down, Key::Right, Key::Back])?;
+            }
+            None => assert_eq!(app.session.page, Page::Menu, "a locked mode opens"),
+            Some(mode) => {
+                assert_eq!(app.session.page, Page::Select(0));
+                press(&mut app, &[Key::Start])?;
+                if !mode.ladder() {
+                    press(&mut app, &[Key::Right, Key::Start, Key::Right, Key::Down, Key::Start])?;
+                }
+                let want = if *mode == Mode::Versus { Mode::Solo } else { *mode };
+                for bout in 0..if mode.ladder() { LADDER } else { 0 } {
+                    assert!(app.session.picks[1].id != app.session.picks[0].id, "{bout}");
+                    let f = app.session.game.as_mut().context("no fight")?;
+                    assert_eq!(f.mode, want);
+                    f.phase = Phase::Result(60);
+                    (f.wins, f.players[1].hp) = ([2, 0], 0);
+                    f.players[0].hp = 100;
+                    press(&mut app, &[Key::Start])?;
+                }
+                if *mode == Mode::Survival {
+                    // one life for all, and it goes on until that is gone
+                    let f = app.session.game.as_mut().context("no fight")?;
+                    assert_eq!(f.players[0].hp, 100 + LIFE / 5);
+                    f.phase = Phase::Result(60);
+                    (f.wins, f.players[0].hp) = ([0, 1], 0);
+                    press(&mut app, &[Key::Start])?;
+                    assert_eq!(app.session.bout, LADDER);
+                }
+                if mode.ladder() {
+                    assert_eq!(app.session.page, Page::Clear);
+                    press(&mut app, &[Key::Start])?;
+                } else {
+                    let f = app.session.game.as_ref().context("no fight")?;
+                    assert_eq!(f.mode, want);
+                    // pause, up to its last line, and out
+                    press(&mut app, &[Key::Start, Key::Down, Key::Start, Key::Start, Key::Up, Key::Up, Key::Start])?;
+                }
+            }
+        }
+        assert_eq!(app.session.page, Page::Menu, "{i}");
+        press(&mut app, &[Key::Right, Key::Back])?;
     }
-    assert_eq!(app.session.page, Page::Clear);
+    assert_eq!(app.session.options[1], 2);
+    let all: usize = (0..STAGES.len()).map(|i| app.data.parts(i).len()).sum();
+    assert_eq!(all, app.data.arenas.len(), "an arena is in two stages or in none");
     Ok(())
 }

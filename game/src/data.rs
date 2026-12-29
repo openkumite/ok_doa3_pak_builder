@@ -19,6 +19,8 @@ pub mod state {
     pub const HOLD: u8 = 5;
     pub const HELD: u8 = 6;
     pub const GUARD: u8 = 7;
+    pub const STUN: u8 = 8;
+    pub const FALL: u8 = 9;
     pub const TAUNT: u8 = 13;
     pub const STOMP: u8 = 14;
     pub const GRAB: u8 = 16;
@@ -41,15 +43,21 @@ pub mod react {
 #[derive(Clone, Copy, Deserialize)]
 #[expect(dead_code, reason = "a place in the list")]
 pub struct Action(pub u16, u8, pub u8, pub u8);
-/// Motion, state, ticks (255: as long as the motion).
+/// Motion, state, ticks (255: as long as the motion), launch (255: none).
 #[derive(Clone, Copy, Deserialize)]
-pub struct Reaction(pub u16, pub u8, pub u8);
+pub struct Reaction(pub u16, pub u8, pub u8, pub u8);
 #[derive(Deserialize)]
 pub struct Attack {
     pub reactions: Vec<u16>,
     /// Which kind of hold catches it; below 0 none.
     pub hold: i16,
     pub damage: u16,
+    /// The action that follows by itself when it hits.
+    pub next: u16,
+    /// How many ticks before the attacker the other is free: after a guard, after a hit.
+    pub less: [i16; 2],
+    /// Which list of turns its launch gets.
+    pub turns: u8,
 }
 #[derive(Deserialize)]
 pub struct Pair {
@@ -61,15 +69,43 @@ pub struct Stomp {
     pub damage: Vec<u16>,
     pub victim: [u16; 2],
 }
-/// Of a motion: its hits (first frame, frame after the last, list of parts) and its sounds (frame, which).
+/// Of a motion: its hits (first frame, frame after the last, list of parts), its sounds (frame, which) and what else
+/// happens (frame, one of `op`, number).
 #[derive(Default, Deserialize)]
-pub struct Script(pub Vec<[u16; 3]>, pub Vec<[u16; 2]>);
+pub struct Script(pub Vec<[u16; 3]>, pub Vec<[u16; 2]>, pub Vec<[u16; 3]>);
+/// The converter's `KEPT` ops.
+pub mod op {
+    /// A string can go on from here (two kinds), until ..
+    pub const OPEN: [u16; 2] = [9, 0x39];
+    pub const SHUT: u16 = 0x3a;
+    /// A part of a throw's damage, in the victim's script.
+    pub const HURT: u16 = 0xe;
+    pub const SHAKE: u16 = 0x13;
+    pub const STILL: u16 = 0x15;
+    /// A hold catches it from here until ..
+    pub const CATCH: [u16; 2] = [0x1a, 0x1b];
+    /// Stunned without a way out.
+    pub const LOST: u16 = 0x20;
+    /// What a hit and a counter hit sound like.
+    pub const SOUND: [u16; 2] = [0x22, 0x2d];
+}
+impl Script {
+    /// The frames where `op` is, with its number.
+    pub fn of(&self, op: u16) -> impl Iterator<Item = (u16, u16)> + '_ {
+        self.2.iter().filter(move |o| o[1] == op).map(|o| (o[0], o[2]))
+    }
+}
 
 #[derive(Deserialize)]
 pub struct Common {
     motions: String,
     reactions: Vec<Reaction>,
     moves: HashMap<u16, Script>,
+    /// Angle (0x10000 a turn), metres a tick, which gravity.
+    pub launches: Vec<(i32, f32, usize)>,
+    /// What a tick takes from the speed up while rising and while falling, what it leaves of the speed ahead, and what
+    /// it takes from that.
+    pub gravities: Vec<[f32; 4]>,
     #[serde(skip)]
     own: OnceCell<Motions>,
 }
@@ -77,6 +113,11 @@ pub struct Common {
 #[derive(Deserialize)]
 pub struct Fighter {
     pub name: String,
+    /// Nationality, sex, birthday, blood type, height and weight, sizes, style, occupation, food, hobby.
+    pub profile: Vec<String>,
+    /// How far they are thrown.
+    pub weight: f32,
+    pub song: u8,
     pub voice: String,
     motions: String,
     pub skeleton: [V3; NBONES],
@@ -93,7 +134,7 @@ pub struct Fighter {
     /// Bones that hit, each with one of the spheres.
     pub parts: Vec<Vec<(usize, usize)>>,
     pub spheres: Vec<[f64; 4]>,
-    pub frames: Vec<[u16; 4]>,
+    pub frames: Vec<[u16; 6]>,
     moves: HashMap<u16, Script>,
     #[serde(skip)]
     pub common: Rc<Common>,
@@ -102,7 +143,14 @@ pub struct Fighter {
 }
 impl Default for Common {
     fn default() -> Self {
-        Self { motions: String::new(), reactions: vec![], moves: HashMap::new(), own: OnceCell::new() }
+        Self {
+            motions: String::new(),
+            reactions: vec![],
+            moves: HashMap::new(),
+            launches: vec![],
+            gravities: vec![],
+            own: OnceCell::new(),
+        }
     }
 }
 
@@ -145,8 +193,15 @@ impl Fighter {
     pub fn action(&self, n: u16) -> Action {
         self.actions.get(usize::from(n)).copied().unwrap_or(Action(0, 0, 255, 255))
     }
-    pub fn frames(&self, n: u16) -> [u16; 4] {
+    pub fn frames(&self, n: u16) -> [u16; 6] {
         self.frames.get(usize::from(n)).copied().unwrap_or_default()
+    }
+    /// From which frame a string goes on after action `n`.
+    pub fn opens(&self, n: u16) -> u16 {
+        let script = self.script(self.action(n).0);
+        let at = script.and_then(|s| s.2.iter().find(|o| op::OPEN.contains(&o[1])));
+        let [start, active, _, more, ..] = self.frames(n);
+        at.map_or(start + active + more, |o| o[0])
     }
     pub fn attack(&self, n: u16) -> Option<&Attack> {
         self.attacks.get(usize::from(self.action(n).3))

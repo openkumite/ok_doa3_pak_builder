@@ -4,6 +4,15 @@ use glam::Mat4;
 use serde::Deserialize;
 use serde_json::Value;
 
+/// A node that turns to the eye (true: up and down too), hangs so far before it, or fades (`rate` values a second).
+#[derive(Clone)]
+pub struct Extra {
+    pub face: Option<bool>,
+    pub ahead: Option<f32>,
+    pub alpha: Vec<f32>,
+    pub rate: f32,
+}
+
 #[derive(Deserialize)]
 pub struct Info {
     pub materials: Vec<Value>,
@@ -34,6 +43,8 @@ struct Mesh {
 #[derive(Deserialize)]
 struct Primitive {
     material: usize,
+    /// 0: points.
+    mode: Option<u32>,
 }
 #[derive(Deserialize)]
 struct Skin {
@@ -59,14 +70,31 @@ impl Info {
         Ok(serde_json::from_slice(bytes.get(20..20 + n).context("short GLB JSON")?)?)
     }
 
-    /// Whether a node is seen: the second scene has the things without a place, and pictures that turn to the eye
-    /// (extras `face`) are not drawn here.
+    /// Whether a node is seen: the second scene has the things without a place.
     pub fn shown(&self, node: usize) -> bool {
-        let loose = self.scenes.get(1).is_some_and(|s| s.nodes.contains(&node));
-        !loose && self.nodes.get(node).is_some_and(|n| n.extras["face"].is_null())
+        !self.scenes.get(1).is_some_and(|s| s.nodes.contains(&node))
+    }
+    /// What else a node does: see `Extra`.
+    pub fn extra(&self, node: usize) -> Option<Extra> {
+        let e = &self.nodes.get(node)?.extras;
+        let alpha: Vec<_> =
+            e["alpha"].as_array().into_iter().flatten().map(|a| a.as_f64().unwrap_or(1.) as f32).collect();
+        let face = e["face"].as_str().map(|f| f == "all");
+        let ahead = e["ahead"].as_f64().map(|a| a as f32);
+        let rate = e["rate"].as_f64().unwrap_or(1.) as f32;
+        (face.is_some() || !alpha.is_empty()).then_some(Extra { face, ahead, alpha, rate })
+    }
+
+    /// What the converter noted at the node with the skeleton.
+    pub fn garments(&self) -> &Value {
+        self.nodes.iter().find(|n| n.skin.is_some()).map_or(&Value::Null, |n| &n.extras)
     }
 
     /// The material of part `k` of a node's mesh, and the node's skeleton.
+    pub fn points(&self, node: usize) -> bool {
+        let mesh = self.nodes.get(node).and_then(|n| self.meshes.get(n.mesh?));
+        mesh.is_some_and(|m| m.primitives.iter().all(|p| p.mode == Some(0)))
+    }
     pub fn part(&self, node: usize, k: usize) -> Result<(usize, Option<usize>)> {
         let n = self.nodes.get(node).context("missing node")?;
         let mesh = n.mesh.and_then(|m| self.meshes.get(m)).context("node without a mesh")?;

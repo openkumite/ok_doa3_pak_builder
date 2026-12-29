@@ -1,33 +1,73 @@
 //! One arena and up to two fighters, resident only while used. Fighters are skinned here, four bones a vertex, on the
 //! bones the fight has.
-use crate::{Catalog, Page, Session, data::Bones, glb::Info, read};
+use crate::{
+    Arena, Catalog, Page, Session,
+    camera::FOV,
+    cloth::Garments,
+    data::Bones,
+    fight::{Fx, PUFFS, Puff, SHAKE},
+    glb::{Extra, Info},
+    read,
+};
 use anyhow::{Context, Result, anyhow, ensure};
-use glam::{Mat4, Vec2, Vec3};
+use glam::{Mat3, Mat4, Vec2, Vec3, Vec4};
 use kumite_assets::console::formats::gltf_model::{self as model, ModelData, Track};
 use kumite_sdk::{
     self as sdk,
     scene::{self, Filter, Light, Scene, Shadow, Surface, Vertex},
 };
-use ok_doa3_converter::character::{BONE_NAMES, NBONES};
+use ok_doa3_converter::{
+    character::{BONE_NAMES, NBONES},
+    xpr::finer,
+};
 
 const PER_SLOT: u32 = 4096;
-/// The soft spot that hits are drawn with.
 /// The clip with what is there for some of the time only.
 const GOING: &str = "coming and going";
-const GLOW: u32 = 3 * PER_SLOT;
+/// The effects' sheet and the mesh of what is drawn with it over the picture.
+const SHEET: u32 = 3 * PER_SLOT;
+const SHEET_SIZE: Vec2 = Vec2::new(512., 832.);
+/// So many vertices of an arena's things may move: the smallest go first.
+const MOST: usize = 16_000;
+/// Of the bones.
+const HEAD: usize = 1;
+/// Arenas with a polished floor, and how much it mirrors.
+const POLISHED: [(&str, f32); 9] = [
+    ("cas", 0.3),
+    ("cas4", 0.25),
+    ("hon", 0.35),
+    ("hn2", 0.25),
+    ("hn3", 0.25),
+    ("cav", 0.45),
+    ("pan", 0.3),
+    ("oct", 0.2),
+    ("sea", 0.35),
+];
 
-pub fn pictures(data: &Catalog) -> Result<()> {
-    for (id, name) in crate::ui::PICTURES {
+pub fn pictures(data: &mut Catalog) -> Result<()> {
+    for (i, name) in crate::ui::PICTURES.iter().enumerate() {
         let file =
-            &data.pictures.iter().find(|p| p.name == name).with_context(|| format!("Missing picture {name}"))?.file;
+            &data.pictures.iter().find(|p| p.name == *name).with_context(|| format!("Missing picture {name}"))?.file;
         let img = image::load_from_memory_with_format(&read(file)?, image::ImageFormat::Png)?.into_rgba8();
-        ensure!(sdk::texture(id, [img.width(), img.height()], true, &img), "Cannot load {file}");
+        ensure!(sdk::texture(i as u32 + 1, [img.width(), img.height()], true, &img), "Cannot load {file}");
+        data.sizes.push([img.width() as f32, img.height() as f32]);
     }
-    let spot = (0..32 * 32).flat_map(|i| {
-        let at = Vec2::new((i % 32) as f32, (i / 32) as f32) / 15.5 - 1.;
-        [((1. - at.length()).max(0.).powf(1.6) * 255.) as u8; 4]
-    });
-    ensure!(scene::material(GLOW, [32, 32], Filter::Smooth, &spot.collect::<Vec<_>>()), "Cannot load the glow");
+    // darker corners, as a lens has them
+    let corner = |i: i32| {
+        let [x, y] = [i % 64, i / 64].map(|k| (k as f32 - 31.5) / 32.);
+        let far = ((x * x + y * y).sqrt() - 0.75).max(0.) / 0.65;
+        [0, 0, 0, (70. * far * far.min(1.)).min(255.) as u8]
+    };
+    let corners: Vec<u8> = (0..64 * 64).flat_map(corner).collect();
+    ensure!(sdk::texture(crate::ui::CORNERS, [64, 64], true, &corners), "Cannot load the corners");
+    let sheet = &data.pictures.iter().find(|p| p.name == "effects").context("Missing the effects")?.file;
+    let img = image::load_from_memory_with_format(&read(sheet)?, image::ImageFormat::Png)?.into_rgba8();
+    ensure!((img.width(), img.height()) == (SHEET_SIZE.x as u32, SHEET_SIZE.y as u32), "Another sheet of effects");
+    ensure!(scene::material(SHEET, [img.width(), img.height()], Filter::Smooth, &img), "Cannot load the effects");
+    // (dust is two pictures, one over into the other)
+    let indices: Vec<u32> = (0..2 * PUFFS as u32).flat_map(|q| [0, 1, 2, 0, 2, 3].map(|k| 4 * q + k)).collect();
+    let none = vec![Vertex::default(); 8 * PUFFS];
+    ensure!(scene::mesh(SHEET, SHEET, Surface::Translucent, true, &none, &indices), "Cannot load the effects");
     Ok(())
 }
 
@@ -47,24 +87,78 @@ struct Part {
     /// How far its picture moves in a second.
     scroll: Vec2,
     moves: bool,
+    /// The opacity of its vertices when a node of it fades.
+    alpha: Vec<f32>,
+    /// Its picture is what is around, as the surface mirrors it.
+    mirrors: bool,
+    /// It lies over another part, with that one's light: the colors without it.
+    over: Vec<[f32; 3]>,
+    /// How far it stands out: cloth has its two sides in the same place, each seen from its own alone on the disc.
+    out: f32,
+}
+
+/// From where the parts are seen, and their light.
+struct Sight {
+    eye: Vec3,
+    right: Vec3,
+    up: Vec3,
+    /// None: an arena, which has its light in its colors.
+    light: Option<(Vec3, [Light; 3])>,
+    /// Nobody is seen farther than this to the left and right (`portraits`).
+    between: [f32; 2],
+}
+impl Sight {
+    fn new(s: &Scene, actor: bool) -> Self {
+        let [right, up, _] = looks(s);
+        let light = actor.then(|| (s.ambient.into(), s.lights));
+        Self { eye: s.eye.into(), right, up, light, between: [f32::MIN, f32::MAX] }
+    }
+    /// Where a surface has the picture of what is around: Direct3D's camera space reflection vector.
+    fn uv(&self, at: Vec3, normal: Vec3) -> [f32; 2] {
+        let to = (at - self.eye).normalize_or_zero();
+        let r = to - normal * 2. * to.dot(normal);
+        [0.5 + 0.5 * r.dot(self.right), 0.5 - 0.5 * r.dot(self.up)]
+    }
+    fn lit(&self, normal: Vec3) -> Vec3 {
+        let Some((ambient, lights)) = self.light else { return Vec3::ONE };
+        let sum = lights.iter().fold(ambient, |sum, l| {
+            sum + Vec3::from(l.color) * normal.dot(Vec3::from(l.toward).normalize_or_zero()).max(0.)
+        });
+        sum.min(Vec3::splat(1.15))
+    }
 }
 
 impl Part {
-    fn pose(&mut self, m: &ModelData, globals: &[Mat4], palettes: &[Vec<Mat4>], seconds: f32) -> Result<()> {
+    fn pose(
+        &mut self,
+        m: &ModelData,
+        globals: &[Mat4],
+        palettes: &[Vec<Mat4>],
+        faint: &[f32],
+        seconds: f32,
+        sight: &Sight,
+    ) -> Result<()> {
         let mut groups = self.groups.iter();
-        let (mut end, mut matrix) = (0, Mat4::IDENTITY);
+        let (mut end, mut matrix, mut seen) = (0, Mat4::IDENTITY, 1.);
         let bones = self.skin.map(|k| &palettes[k]);
         let shift = (self.scroll * seconds).fract();
         for (n, (out, &i)) in self.vertices.iter_mut().zip(&self.source).enumerate() {
             if n == end {
                 let &(to, node, local) = groups.next().context("vertex of no node")?;
                 (end, matrix) = (to, globals[node] * local);
+                seen = faint.get(node).copied().unwrap_or(1.);
+            }
+            if let Some(a) = self.alpha.get(n) {
+                out.color[3] = a * seen;
             }
             let v = &m.vertices[i];
             if self.scroll != Vec2::ZERO {
                 out.uv = (Vec2::from(v.uv) + shift).into();
             }
             if !self.moves {
+                if self.mirrors {
+                    out.uv = sight.uv(out.pos.into(), Vec3::from_slice(&out.normal));
+                }
                 continue;
             }
             let (mut at, mut normal) = (Vec3::ZERO, Vec3::ZERO);
@@ -78,8 +172,20 @@ impl Part {
                 at = matrix.transform_point3(v.pos.into());
                 normal = matrix.transform_vector3(v.normal.into());
             }
+            let normal = normal.normalize_or_zero();
+            at += normal * self.out;
+            at.x = at.x.clamp(sight.between[0], sight.between[1]);
+            if self.mirrors {
+                out.uv = sight.uv(at, normal);
+            }
+            if let Some(&color) = self.over.get(n) {
+                let [r, g, b] = (Vec3::from(color) * sight.lit(normal)).into();
+                out.color = [r, g, b, out.color[3]];
+                // (in front of the part it lies on)
+                at += (sight.eye - at).normalize_or_zero() * 0.004;
+            }
             out.pos = at.into();
-            out.normal = normal.normalize_or_zero().extend(0.).into();
+            out.normal = normal.extend(out.normal[3]).into();
         }
         Ok(())
     }
@@ -91,6 +197,10 @@ struct Model {
     parts: Vec<Part>,
     materials: Vec<u32>,
     skins: Vec<Vec<(usize, Mat4)>>,
+    garments: Garments,
+    /// What nodes do besides moving, and how much of each is seen now.
+    extras: Vec<(usize, Extra)>,
+    faint: Vec<f32>,
     /// The nodes of the 17 bones, and of all nodes the parents before their children.
     bones: Vec<usize>,
     order: Vec<usize>,
@@ -107,7 +217,7 @@ impl Drop for Model {
 }
 
 impl Model {
-    fn load(file: &str, slot: usize) -> Result<Self> {
+    fn load(file: &str, slot: usize, polish: Option<(f32, f32)>) -> Result<Self> {
         let bytes = read(file)?;
         let info = Info::read(&bytes)?;
         let data = ModelData::from_glb(&bytes).map_err(|e| anyhow!("{file}: {e}"))?;
@@ -121,11 +231,27 @@ impl Model {
         let base = slot as u32 * PER_SLOT;
         let skins = info.skins(&bytes)?;
         drop(bytes);
-        let mut this =
-            Self { file: file.into(), data, parts: vec![], materials: vec![], skins, bones: vec![], order: vec![] };
+        let mut this = Self {
+            file: file.into(),
+            data,
+            parts: vec![],
+            materials: vec![],
+            skins,
+            garments: Garments::default(),
+            extras: vec![],
+            faint: vec![],
+            bones: vec![],
+            order: vec![],
+        };
         let m = &mut this.data;
-        for (i, im) in m.images.drain(..).enumerate() {
+        let skins: Vec<bool> = m.images.iter().map(|im| actor && skin(&im.rgba)).collect();
+        for (i, mut im) in m.images.drain(..).enumerate() {
             let id = base + 1 + i as u32;
+            // (the fighters' are 128 wide or less, and seen from near)
+            if actor && (8..=512).contains(&im.width) && (8..=512).contains(&im.height) {
+                im.rgba = finer(&im.rgba, [im.width as usize, im.height as usize]);
+                (im.width, im.height) = (2 * im.width, 2 * im.height);
+            }
             ensure!(
                 scene::material(id, [im.width, im.height], Filter::Smooth, &im.rgba),
                 "Cannot load a picture of {file}"
@@ -139,6 +265,12 @@ impl Model {
             for name in BONE_NAMES {
                 let at = m.nodes.iter().position(|n| n.name == name);
                 this.bones.push(at.with_context(|| format!("{file} has no {name}"))?);
+            }
+            let joints = this.skins.first().with_context(|| format!("{file} has no skeleton"))?;
+            this.garments = Garments::new(info.garments(), joints.iter().map(|j| m.nodes[j.0].t).collect())?;
+            // these hang from their ring alone; the file blends the two bones for viewers that cannot move the rings
+            for v in m.vertices.iter_mut().filter(|v| v.joints[2] as usize != 0) {
+                v.weights = [0., 0., 1., 0.];
             }
         }
         let depth = |mut i: usize| {
@@ -155,18 +287,36 @@ impl Model {
         for ch in m.clips.get("moving").iter().flat_map(|c| &c.channels) {
             animated[ch.node] = true;
         }
+        // points are little pictures: a spark alone looks at the eye, of the many snowflakes every fourth is enough
+        for p in m.prims.iter_mut().filter(|p| info.points(p.node as usize)) {
+            let (start, count) = (p.first_index as usize, p.count as usize);
+            let points = m.indices.get(start..start + count).context("bad points")?.to_vec();
+            p.first_index = m.indices.len() as u32;
+            for &i in points.iter().step_by(4) {
+                let (v, first) = (*m.vertices.get(i as usize).context("bad point")?, m.vertices.len() as u32);
+                for (x, y) in [(0., 0.), (1., 0.), (1., 1.), (0., 1.)] {
+                    let mut v = v;
+                    (v.pos[0], v.pos[1]) = (v.pos[0] + (x - 0.5) * 0.05, v.pos[1] + (y - 0.5) * 0.05);
+                    v.uv = [x, 1. - y];
+                    m.vertices.push(v);
+                }
+                m.indices.extend([0, 1, 2, 0, 2, 3].map(|k| first + k));
+            }
+            p.count = m.indices.len() as u32 - p.first_index;
+        }
         let mut size = vec![0; m.nodes.len()];
         for p in &m.prims {
             size[p.node as usize] += p.count / 3;
         }
-        // shortcut: what the game makes and throws away all the time (spray, sparks, falling leaves) and pictures that
-        // turn to the eye are left out: draw them when the engine can draw many copies of a mesh
+        // shortcut: only so much of what comes and goes (spray, leaves, sparks) is moved each frame, the largest things
+        // are left out: draw all when the engine can draw many copies of a mesh
         let mut left = vec![false; m.nodes.len()];
         if let Some(clip) = m.clips.get_mut(GOING) {
             for ch in &clip.channels {
                 left[ch.node] = true;
             }
-            // (but large things that are there nearly always: DOATEC's floor)
+            let mut going: Vec<usize> = (0..left.len()).filter(|&i| left[i]).collect();
+            // (and large things that are there nearly always: DOATEC's floor)
             for ch in &clip.channels {
                 if let Track::S(v) = &ch.track {
                     let ends = ch.times.iter().skip(1).copied().chain([clip.duration]);
@@ -181,12 +331,30 @@ impl Model {
                     left[ch.node] = on < clip.duration * 0.9 || size[ch.node] < 100;
                 }
             }
+            going.sort_by_key(|&i| size[i]);
+            let mut room = MOST;
+            for i in going {
+                // (a vertex or two a triangle)
+                let Some(rest) = room.checked_sub(2 * size[i] as usize) else { break };
+                (room, left[i]) = (rest, false);
+            }
             clip.channels.retain(|ch| !left[ch.node]);
             for ch in &clip.channels {
                 animated[ch.node] = true;
             }
         }
-        let (mut before, mut k) = (usize::MAX, 0);
+        for i in (0..m.nodes.len()).filter(|&i| !actor && !left[i]) {
+            let spark = info.points(i).then(|| Extra { face: Some(true), ahead: None, alpha: vec![], rate: 1. });
+            // (the flakes of a node are around it, not at it: they do not turn)
+            let spark = spark.filter(|_| size[i] == 2);
+            let e = info.extra(i).map(|e| Extra { face: e.face.or(spark.as_ref().and(Some(true))), ..e }).or(spark);
+            if let Some(e) = e {
+                animated[i] = true;
+                this.extras.push((i, e));
+            }
+        }
+        let fades = |node: usize| this.extras.iter().any(|(i, e)| *i == node && !e.alpha.is_empty());
+        let (mut before, mut k, mut sheens) = (usize::MAX, 0, vec![]);
         for p in &m.prims {
             let node = p.node as usize;
             k = if node == before { k + 1 } else { 0 };
@@ -196,7 +364,8 @@ impl Model {
             }
             let (material, skin) = info.part(node, k)?;
             let look = info.materials.get(material).context("missing material")?;
-            let clear = look["alphaMode"] == "BLEND";
+            let faded = fades(node);
+            let clear = faded || look["alphaMode"] == "BLEND";
             let surface = match (actor, clear) {
                 (true, _) => Surface::Actor,
                 (_, true) => Surface::Translucent,
@@ -213,6 +382,11 @@ impl Model {
             let ix = m.indices.get(start..start + p.count as usize).context("bad triangle list")?;
             let lo = *ix.iter().min().context("empty part")? as usize;
             let hi = *ix.iter().max().context("empty part")? as usize;
+            let extras = &look["extras"];
+            let mirrors = extras["mirrors"] == true;
+            // the disc's own strength and power of the highlight
+            let [strong, power] = [0, 1].map(|c| extras["shine"][c].as_f64().unwrap_or(0.) as f32);
+            let bare = look["alphaMode"].is_null() && p.texture.is_some_and(|t| skins.get(t).is_some_and(|s| *s));
             let factor =
                 [0, 1, 2, 3].map(|c| look["pbrMetallicRoughness"]["baseColorFactor"][c].as_f64().unwrap_or(1.) as f32);
             let vertices: Vec<_> = m
@@ -229,33 +403,74 @@ impl Model {
                         }
                     }
                     let material = match surface {
-                        Surface::Actor => [0.06, 16., 0., 1.],
-                        Surface::Scenery => [0.; 4],
+                        // (2: skin, which the light goes into)
+                        Surface::Actor if bare => [0.4 * strong, 14., 2., 1.],
+                        Surface::Actor => [0.5 * strong, 1.6 * power.max(5.), 0., 1.],
+                        // (the mesh is where its node puts it, if it stays there)
+                        Surface::Scenery => {
+                            let shine = polish.filter(|p| !moves && (v.pos[1] - p.0).abs() < 0.08).map_or(0., |p| p.1);
+                            [0.3 * shine, 30., 0., shine]
+                        }
                         _ => [1.; 4],
                     };
-                    Vertex { pos: v.pos, normal: Vec3::from(v.normal).extend(0.).into(), uv: v.uv, color, material }
+                    // (16: in the fog, where there is one)
+                    Vertex { pos: v.pos, normal: Vec3::from(v.normal).extend(16.).into(), uv: v.uv, color, material }
                 })
                 .collect();
             let indices: Vec<_> = ix.iter().map(|i| i - lo as u32).collect();
             let texture = p.texture.map_or(base, |t| base + 1 + t as u32);
-            let changes = moves || scroll != Vec2::ZERO;
+            let out = if actor && look["doubleSided"] == false { 0.0015 } else { 0. };
+            let changes = moves || mirrors || scroll != Vec2::ZERO;
             let source = if changes { (lo..=hi).collect() } else { vec![] };
             let local =
                 if skin.is_none() && rest[node].determinant() != 0. { rest[node].inverse() } else { Mat4::IDENTITY };
             let like = |q: &Part| {
-                (q.texture, q.surface, q.moves, q.scroll) == (texture, surface, moves, scroll)
+                (q.texture, q.surface, q.moves, q.scroll, q.mirrors, q.out)
+                    == (texture, surface, moves, scroll, mirrors, out)
+                    && q.over.is_empty()
+                    && q.alpha.is_empty() != faded
                     && q.vertices.len() + vertices.len() < 60_000
             };
             // (what is seen through keeps its order)
             let with = match (actor, surface) {
                 (true, _) => None,
                 (_, Surface::Scenery) => this.parts.iter().rposition(like),
+                // (sprites that come and go are too faint and small for their order to matter)
+                _ if moves => this.parts.iter().rposition(like),
                 _ => this.parts.len().checked_sub(1).filter(|&n| like(&this.parts[n])),
             };
+            // silk, satin and metal have a second picture over the first
+            if let Some(t) = extras["sheen"].as_u64() {
+                let groups = vec![(vertices.len(), node, local)];
+                let mut vertices = vertices.clone();
+                let near = |v: &mut Vertex| {
+                    v.material = [1.; 4];
+                    v.color[3] = 1.;
+                };
+                vertices.iter_mut().for_each(near);
+                sheens.push(Part {
+                    id: 0,
+                    texture: base + 1 + t as u32,
+                    surface: Surface::Translucent,
+                    source: (lo..=hi).collect(),
+                    over: vertices.iter().map(|v| [v.color[0], v.color[1], v.color[2]]).collect(),
+                    vertices,
+                    indices: indices.clone(),
+                    skin,
+                    groups,
+                    scroll: Vec2::ZERO,
+                    // (so that it comes in front of what it lies on)
+                    moves: true,
+                    alpha: vec![],
+                    mirrors: true,
+                    out,
+                });
+            }
             if let Some(n) = with {
                 let q = &mut this.parts[n];
                 let first = q.vertices.len() as u32;
                 q.indices.extend(indices.iter().map(|i| i + first));
+                q.alpha.extend(vertices.iter().filter(|_| faded).map(|v| v.color[3]));
                 q.vertices.extend(vertices);
                 q.source.extend(source);
                 q.groups.push((q.vertices.len(), node, local));
@@ -264,7 +479,28 @@ impl Model {
             ensure!(this.parts.len() < limit, "{file} has too many parts");
             let id = base + this.parts.len() as u32;
             let groups = vec![(vertices.len(), node, local)];
-            this.parts.push(Part { id, texture, surface, source, vertices, indices, skin, groups, scroll, moves });
+            let alpha = vertices.iter().filter(|_| faded).map(|v| v.color[3]).collect();
+            this.parts.push(Part {
+                id,
+                texture,
+                surface,
+                source,
+                vertices,
+                indices,
+                skin,
+                groups,
+                scroll,
+                moves,
+                alpha,
+                mirrors,
+                over: vec![],
+                out,
+            });
+        }
+        for mut q in sheens {
+            q.id = base + this.parts.len() as u32;
+            ensure!(this.parts.len() < limit, "{file} has too many parts");
+            this.parts.push(q);
         }
         for q in &mut this.parts {
             let changes = !q.source.is_empty();
@@ -280,20 +516,24 @@ impl Model {
         Ok(this)
     }
 
-    fn move_parts(&mut self, globals: &[Mat4], s: &mut Scene) -> Result<()> {
+    /// The meshes to draw after everybody: what is seen through.
+    fn move_parts(&mut self, globals: &[Mat4], s: &mut Scene, sight: &Sight) -> Result<Vec<u32>> {
+        let mut clear = vec![];
         let palettes: Vec<Vec<Mat4>> =
             self.skins.iter().map(|k| k.iter().map(|&(j, inverse)| globals[j] * inverse).collect()).collect();
         let seconds = s.tick as f32 / 60.;
         for p in &mut self.parts {
-            p.pose(&self.data, globals, &palettes, seconds)?;
+            p.pose(&self.data, globals, &palettes, &self.faint, seconds, sight)?;
             ensure!(p.source.is_empty() || scene::mesh_move(p.id, &p.vertices), "Cannot move a mesh of {}", self.file);
-            s.meshes.push(p.id);
+            if p.surface == Surface::Translucent { &mut clear } else { &mut s.meshes }.push(p.id);
         }
-        Ok(())
+        Ok(clear)
     }
 
-    /// shortcut: hair and loose clothes keep still on their bones; the gallery's page has how the game swings them.
-    fn act(&mut self, s: &mut Scene, bones: &Bones) -> Result<()> {
+    fn act(&mut self, s: &mut Scene, bones: &Bones, floor: f32) -> Result<()> {
+        self.act_between(s, bones, floor, [f32::MIN, f32::MAX])
+    }
+    fn act_between(&mut self, s: &mut Scene, bones: &Bones, floor: f32, between: [f32; 2]) -> Result<()> {
         let mut globals = vec![Mat4::IDENTITY; self.data.nodes.len()];
         for &i in &self.order {
             let n = &self.data.nodes[i];
@@ -303,10 +543,20 @@ impl Model {
                 None => n.parent.map_or(own, |p| globals[p] * own),
             };
         }
-        self.move_parts(&globals, s)
+        let joints = &self.skins[0];
+        let mut world: Vec<_> = joints.iter().map(|j| globals[j.0]).collect();
+        self.garments.act(&mut world, s.tick, floor);
+        for (j, m) in joints.iter().zip(world) {
+            globals[j.0] = m;
+        }
+        let sight = Sight { between, ..Sight::new(s, true) };
+        // (its sheen before what the arena has of glass and mist)
+        let sheen = self.move_parts(&globals, s, &sight)?;
+        s.meshes.extend(sheen);
+        Ok(())
     }
 
-    fn arena(&mut self, s: &mut Scene) -> Result<()> {
+    fn arena(&mut self, s: &mut Scene) -> Result<Vec<u32>> {
         let mut nodes = self.data.nodes.clone();
         for name in ["moving", GOING] {
             let Some(clip) = self.data.clips.get(name) else { continue };
@@ -322,23 +572,162 @@ impl Model {
                 }
             }
         }
-        self.move_parts(&model::rest_globals(&nodes), s)
+        let mut globals = model::rest_globals(&nodes);
+        let [right, up, back] = looks(s);
+        let eye = Vec3::from(s.eye);
+        let flat = Mat3::from_rotation_y(back.x.atan2(back.z));
+        self.faint.resize(nodes.len(), 1.);
+        for (i, e) in &self.extras {
+            if !e.alpha.is_empty() {
+                self.faint[*i] = e.alpha[(s.tick as f32 / 60. * e.rate) as usize % e.alpha.len()];
+            }
+            if let Some(tilt) = e.face {
+                let (n, turn) = (&nodes[*i], if tilt { Mat3::from_cols(right, up, back) } else { flat });
+                let at = e.ahead.map_or(n.t, |far| eye - back * far);
+                globals[*i] = Mat4::from_translation(at)
+                    * Mat4::from_mat3(turn)
+                    * Mat4::from_scale_rotation_translation(n.s, n.r, Vec3::ZERO);
+            }
+        }
+        let sight = Sight::new(s, false);
+        self.move_parts(&globals, s, &sight)
     }
 }
 
-/// A spot of light that looks at the eye.
-fn spot(s: &mut Scene, at: Vec3, size: f32, [r, g, b]: [f32; 3]) {
-    let ahead = (Vec3::from(s.target) - Vec3::from(s.eye)).normalize_or(Vec3::Z);
-    let side = ahead.cross(Vec3::Y).normalize_or(Vec3::X);
-    let up = side.cross(ahead);
-    let corners = [(-1., -1.), (1., -1.), (1., 1.), (-1., -1.), (1., 1.), (-1., 1.)].map(|(x, y)| Vertex {
-        pos: (at + (side * x + up * y) * size).into(),
-        uv: [(x + 1.) / 2., (y + 1.) / 2.],
-        color: [r, g, b, 1.],
+/// Whether a picture is bare skin: it is of skin's colors nearly everywhere, and even.
+fn skin(rgba: &[u8]) -> bool {
+    let like = |p: &[u8]| {
+        let [r, g, b] = [p[0], p[1], p[2]].map(f32::from);
+        let (red, warm) = (g / r.max(1.), b / r.max(1.));
+        r > 60. && (0.55..0.9).contains(&red) && (0.35..0.82).contains(&warm) && g > b * 1.05
+    };
+    let all = rgba.len() / 4;
+    let some = rgba.as_chunks::<4>().0.iter().step_by(1 + all / 1000);
+    let count = some.len();
+    some.filter(|p| like(&p[..])).count() * 10 > count * 8
+}
+
+/// The picture's axes: to the right, up, and back to the eye.
+fn looks(s: &Scene) -> [Vec3; 3] {
+    let back = (Vec3::from(s.eye) - Vec3::from(s.target)).normalize_or(Vec3::Z);
+    let right = Vec3::Y.cross(back).normalize_or(Vec3::X);
+    [right, back.cross(right), back]
+}
+
+/// A picture of the sheet (its corner and size there), standing at `at` with half its size `half`.
+fn card([right, up, _]: [Vec3; 3], at: Vec3, half: Vec2, from: Vec2, size: Vec2, color: Vec4) -> [Vertex; 4] {
+    [(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)].map(|(x, y)| Vertex {
+        pos: (at + right * x * half.x + up * y * half.y).into(),
+        // (a little inside: the neighbours' edges must not show)
+        uv: ((from + 2. + Vec2::new((x + 1.) / 2., (1. - y) / 2.) * (size - 4.)) / SHEET_SIZE).into(),
+        color: color.into(),
         material: [1.; 4],
-        normal: [0.; 4],
-    });
-    s.sparks = Some((GLOW, bytemuck::cast_slice(&corners).to_vec()));
+        normal: [0., 0., 0., 16.],
+    })
+}
+
+/// Half a cloud's width and height, and how much of it is seen, after `age` ticks: the disc's sizes at four times.
+fn cloud(kind: Fx, age: f32) -> (Vec2, f32) {
+    let (wide, high, at, alpha, keeps) = match kind {
+        Fx::Step => ([0.107, 0.26, 0.37, 0.667], [0.13, 0.147, 0.229, 0.32], [3., 8., 40.], 0.42, 0.96),
+        Fx::Land => ([0.48, 0.53, 1., 3.78], [0.24, 0.27, 0.5, 1.6], [3., 8., 110.], 0.56, 0.96),
+        _ => ([0.09, 0.32, 1.77, 7.87], [0.04, 0.12, 0.75, 3.3], [2., 6., 90.], 0.57, 0.9875),
+    };
+    let size = |v: [f32; 4]| {
+        let times = [0., at[0], at[1], at[2]];
+        let k = (1..3).find(|&k| age < times[k]).unwrap_or(3);
+        let t = ((age - times[k - 1]) / (times[k] - times[k - 1])).clamp(0., 1.);
+        (v[k - 1] + (v[k] - v[k - 1]) * t) * 0.8
+    };
+    let fade = (f32::from(kind.life()) - age).min(12.) / 12.;
+    (Vec2::new(size(wide), size(high)), alpha * f32::powf(keeps, age) * fade)
+}
+
+/// Dust and splashes as a mesh, flashes as the scene's lights.
+fn puffs(s: &mut Scene, all: &[Puff], clear: &mut Vec<u32>) {
+    let axes = looks(s);
+    let small = |i: usize| (Vec2::new(64. * i as f32, 128.), Vec2::splat(64.));
+    let lit = (Vec3::from(s.ambient) + Vec3::from(s.lights[0].color) * 0.6).min(Vec3::ONE);
+    let (mut over, mut light) = (vec![], vec![]);
+    for p in all {
+        let age = f32::from(p.age);
+        let left = 1. - age / f32::from(p.kind.life());
+        match p.kind {
+            Fx::Hit(_) | Fx::Guard => {
+                // (bursts 2 to 5 of the row: a flash, then its rays)
+                let (picture, size, color) = match p.kind {
+                    Fx::Hit(hard) => {
+                        let picture = [3, 4, 5, 6][(p.age as usize / 3).min(3)];
+                        (picture, 0.3 + 0.16 * f32::from(hard), Vec3::new(1.25, 1., 0.75))
+                    }
+                    _ => ([3, 6, 6][p.age as usize / 4], 0.22, Vec3::new(0.45, 0.75, 1.3)),
+                };
+                let ((from, size_there), color) = (small(picture), color * left);
+                let half = Vec2::splat(size * (0.7 + 0.6 * (1. - left)));
+                // (before the body it hits)
+                let q = card(axes, p.at + axes[2] * 0.25, half, from, size_there, color.extend(1.));
+                light.extend([q[0], q[1], q[2], q[0], q[2], q[3]]);
+                s.flash = Some((color.into(), p.at.into()));
+            }
+            Fx::Splash => {
+                let k = p.age.min(16) as f32;
+                let from = Vec2::new(k % 4., (k / 4.).floor()) * 128. + Vec2::Y * 192.;
+                let half = Vec2::splat(0.55);
+                let color = Vec4::new(1., 1., 1., 0.9 * (left * 3.).min(1.));
+                over.extend(card(axes, p.at + Vec3::Y * half.y * 0.8, half, from, Vec2::splat(128.), color));
+            }
+            _ => {
+                let (half, alpha) = cloud(p.kind, age);
+                let at = p.at + Vec3::Y * (0.03 + half.y * 0.5) + axes[2] * 0.4;
+                // a running picture first, then one that only grows
+                let k = p.age.min(13);
+                let run = Vec2::new(f32::from(k / 4) * 128. + f32::from(k % 2) * 64., f32::from(k % 4 / 2) * 64.);
+                let turn = ((age - 8.) / 6.).clamp(0., 1.);
+                let color = lit * Vec3::new(1., 0.95, 0.88);
+                over.extend(card(axes, at, half, run, Vec2::splat(64.), color.extend(alpha * (1. - turn))));
+                let (from, size) = small(0);
+                over.extend(card(axes, at, half, from, size, color.extend(alpha * turn)));
+            }
+        }
+    }
+    if !light.is_empty() {
+        s.sparks = Some((SHEET, bytemuck::cast_slice(&light).to_vec()));
+    }
+    if !over.is_empty() {
+        over.resize(8 * PUFFS, Vertex::default());
+        if scene::mesh_move(SHEET, &over) {
+            clear.push(SHEET);
+        }
+    }
+}
+
+/// The arena's own lights on the fighters.
+fn light(s: &mut Scene, a: &Arena) -> [f32; 3] {
+    // (what the picture adds: its shadows never get as black as a real dark night)
+    s.ambient = a.light.ambient.map(|x| x.max(0.36) + 0.12);
+    // (a sun as bright as the disc's would burn out the clothes: together no more than this)
+    let sum: Vec3 = a.light.lights.iter().map(|l| Vec3::from(l.1)).sum();
+    let dim = (1.1 / sum.max_element().max(0.01)).min(1.);
+    for (to, &(toward, color)) in s.lights.iter_mut().zip(&a.light.lights) {
+        *to = Light { toward, color: color.map(|c| c * dim) };
+    }
+    if let Some((color, [from, to])) = a.light.fog {
+        let slope = 255. / (to - from);
+        s.fog = Some((color, [to * slope, -slope / 1000., 0.]));
+        s.background = Some(color.map(|c| (c * 255.) as u8));
+    }
+    // the shadow falls from the strongest light, but never flatter than this
+    let toward = Vec3::from(s.lights[0].toward);
+    Vec3::new(toward.x, toward.y.max(0.75), toward.z).normalize().into()
+}
+
+/// Where an arena leaves the third light free, it comes from behind the fighters: it draws their edges.
+fn rim(s: &mut Scene) {
+    if s.lights[2].color == [0.; 3] {
+        let [right, _, back] = looks(s);
+        let toward = (right * 0.5 - back + Vec3::Y * 0.7).normalize();
+        s.lights[2] = Light { toward: toward.into(), color: s.ambient.map(|x| 0.3 + 0.5 * x) };
+    }
 }
 
 #[derive(Default)]
@@ -346,11 +735,11 @@ pub struct View {
     slots: [Option<Model>; 3],
 }
 impl View {
-    fn model(&mut self, slot: usize, file: &str) -> Result<&mut Model> {
+    fn model(&mut self, slot: usize, file: &str, polish: Option<(f32, f32)>) -> Result<&mut Model> {
         let entry = &mut self.slots[slot];
         if entry.as_ref().is_none_or(|m| m.file != file) {
             *entry = None;
-            *entry = Some(Model::load(file, slot)?);
+            *entry = Some(Model::load(file, slot, polish)?);
         }
         entry.as_mut().context("Missing model")
     }
@@ -363,38 +752,32 @@ impl View {
         let dir = [0.36, 0.84, 0.4];
         s.lights[0] = Light { toward: dir, color: [0.56, 0.52, 0.47] };
         s.lights[1] = Light { toward: [-0.4, 0.44, -0.8], color: [0.22, 0.27, 0.36] };
-        s.tick = g.game.as_ref().map_or(g.time, |f| f.ticks);
+        s.tick = g.game.as_ref().map_or(g.age, |f| f.ticks);
+        let mut toward = dir;
+        let arena = &data.arenas[g.place(data)];
+        let polish = POLISHED.iter().find(|p| p.0 == arena.id).map(|p| (arena.floor.high, p.1));
         if !matches!(g.page, Page::Select(_)) {
-            self.model(0, &data.arenas[g.arena].file)?.arena(&mut s)?;
+            toward = light(&mut s, arena);
+            s.mirror = polish.map(|p| p.0);
         }
         let mut points = [[0.; 3]; 2];
         // the menus look from where a fight starts
-        let start = &data.arenas[g.arena].floor;
+        let start = &arena.floor;
         let here = Vec2::from(start.start);
         let stand = Vec3::new(here.x, start.high, here.y);
         if let Some(f) = &g.game {
-            let [a, b] = [&f.players[0], &f.players[1]];
-            let mid = (a.pos + b.pos) * 0.5;
-            let d = ((a.pos.distance(b.pos) + 1.9) / (aspect * 0.62)).max(3.5);
-            let mut eye = mid + f.line.perp() * d;
-            // (this side of the walls)
-            if let Some(g) = &f.ground {
-                eye = mid.lerp(eye, (g.free(mid, eye) - 0.3 / d).max(2. / d));
-            }
-            let floor = (a.floor + b.floor) * 0.5;
-            let high = floor + (a.height + b.height) * 0.28;
-            s.eye = [eye.x, 1.15 + 0.1 * (d - 3.5) + high, eye.y];
-            s.target = [mid.x, 0.95 + high, mid.y];
+            // (a shake dies down)
+            let k = f32::from(f.shake) / f32::from(SHAKE);
+            let t = f.ticks as f32;
+            let jolt = Vec3::new((t * 2.1).sin(), (t * 2.9).cos(), 0.) * 0.035 * k * k;
+            // (a narrow window sees as much to the sides)
+            s.fov = FOV * (1.33 / aspect).max(1.);
+            (s.eye, s.target) = ((f.camera.eye + jolt).into(), (f.camera.target + jolt).into());
+            rim(&mut s);
             for (i, p) in f.players.iter().enumerate() {
                 let bones = p.seen(&data.fighters);
-                self.model(i + 1, data.model(g.picks[i]))?.act(&mut s, &bones)?;
+                self.model(i + 1, data.model(g.picks[i]), None)?.act(&mut s, &bones, p.floor)?;
                 points[i] = [p.pos.x, p.floor, p.pos.y];
-            }
-            if let Some(h) = f.impact {
-                let color = if h.blocked { [0.3, 0.6, 1.] } else { [1.4, 0.7, 0.2] };
-                let left = 1. - f32::from(h.age) / 15.;
-                spot(&mut s, h.at, 0.2 + 0.4 * (1. - left), color.map(|c| c * left));
-                s.flash = Some((h.at.into(), color.map(|c| c * left)));
             }
         } else if g.page == Page::Gallery {
             let f = &data.fighters[g.picks[0].id];
@@ -404,27 +787,53 @@ impl View {
             s.target = (stand + Vec3::Y * 0.85).into();
             points = [stand.into(); 2];
             let bones = f.bones(&f.skeleton, motion, frame, here, stand.y, Vec2::Y);
-            self.model(1, data.model(g.picks[0]))?.act(&mut s, &bones)?;
+            self.model(1, data.model(g.picks[0]), None)?.act(&mut s, &bones, stand.y)?;
         } else if let Page::Select(side) = g.page {
-            // left of the middle, for the fighter to stand at the right
-            (s.eye, s.target) = ([-0.85, 1.05, 3.6], [-0.85, 0.85, 0.]);
-            // while the cursor runs over the faces nobody is loaded
-            let file = data.model(g.picks[side]);
-            if g.time > 12 || self.slots[1].as_ref().is_some_and(|m| m.file == *file) {
-                let f = &data.fighters[g.picks[side].id];
+            // a portrait in each of the boxes (`ui::BOXES`): from so far that both look the same way
+            const FAR: f32 = 6.;
+            /// How much of the world the picture is high.
+            const HIGH: f32 = 0.74;
+            s.background = Some([0; 3]);
+            (s.eye, s.target) = ([0., 0., FAR], [0.; 3]);
+            s.fov = 2. * (HIGH / 2. / FAR * (1.333 / aspect).max(1.)).atan();
+            for i in 0..=side {
+                let file = data.model(g.picks[i]);
+                // while the cursor runs over the faces nobody is loaded
+                if (i == side && g.time <= crate::WAIT) && self.slots[i + 1].as_ref().is_none_or(|m| m.file != *file) {
+                    continue;
+                }
+                let f = &data.fighters[g.picks[i].id];
                 let motion = f.action(0).0;
                 let frame = (g.time % u32::from(f.length(motion))) as u16;
-                let bones = f.bones(&f.skeleton, motion, frame, Vec2::ZERO, 0., Vec2::new(-0.4, 0.92));
-                self.model(1, file)?.act(&mut s, &bones)?;
+                let turn = if i == 0 { 0.5 } else { -0.5f32 };
+                let mut bones = f.bones(&f.skeleton, motion, frame, Vec2::ZERO, 0., Vec2::new(turn.sin(), turn.cos()));
+                // the head as it stands first in the middle of the box, a little high
+                let first = f.bones(&f.skeleton, motion, 0, Vec2::ZERO, 0., Vec2::new(turn.sin(), turn.cos()));
+                let middle = [-0.2975, 0.296][i] * HIGH;
+                let by = Vec3::new(middle, 45. / 480. * HIGH, 0.) - first[HEAD].1 - Vec3::Y * 0.07;
+                bones.iter_mut().for_each(|b| b.1 += by);
+                // (nobody reaches into the other's box: the edge is under the page between them)
+                let between = if i == 0 { [f32::MIN, 0.] } else { [0., f32::MAX] };
+                self.model(i + 1, file, None)?.act_between(&mut s, &bones, 0., between)?;
             }
         } else {
-            let yaw = g.time as f32 * 0.003;
+            let t = g.age as f32 * 0.003;
+            // (the modes: over the beach to the sea)
+            let yaw = if matches!(g.page, Page::Menu | Page::Options) { 0.42 + 0.12 * t.sin() } else { t };
             s.eye = (stand + Vec3::new(4.5 * yaw.sin(), 1.5, 4.5 * yaw.cos())).into();
             s.target = (stand + Vec3::Y).into();
         }
         if matches!(g.page, Page::Battle | Page::Gallery) {
             let floor = g.game.as_ref().map_or(stand.y, |f| f.players[0].floor.min(f.players[1].floor));
-            s.shadow = Some(Shadow { toward: dir, floor, alpha: 0.5, around: points });
+            s.shadow = Some(Shadow { toward, floor, alpha: 0.5, around: points });
+        }
+        if !matches!(g.page, Page::Select(_)) {
+            // the arena before the fighters, what is seen through after them
+            let fighters = std::mem::take(&mut s.meshes);
+            let mut clear = self.model(0, &arena.file, polish)?.arena(&mut s)?;
+            s.meshes.extend(fighters);
+            puffs(&mut s, g.game.as_ref().map_or(&[], |f| &f.puffs), &mut clear);
+            s.meshes.extend(clear);
         }
         scene::show(Some(s.clone()));
         Ok(s)
