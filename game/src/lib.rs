@@ -85,7 +85,7 @@ pub struct Arena {
     pub file: String,
     pub floor: Floor,
     pub light: Lights,
-    falls: Option<ground::Falls>,
+    pub falls: Option<ground::Falls>,
 }
 /// Towards each light and its color, the strongest first; the fog's color and from where to where it thickens.
 #[derive(Deserialize)]
