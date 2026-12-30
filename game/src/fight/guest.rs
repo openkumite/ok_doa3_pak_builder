@@ -993,6 +993,21 @@ mod tests {
             bad.push(format!("{who}: {on} of {} stomps", stomps.len()));
         }
         assert!(g[0].win(Vec3::ZERO, Vec3::Z) > 60);
+        // ahead twice and held: the dash becomes the run, without the stance between, and ends at the other
+        for apart in [6., 2.4] {
+            place(&mut g, apart);
+            let ahead = |t| Pad { right: !(4..9).contains(&t), ..pad(0) };
+            let mut was = vec![];
+            for t in 0..100 {
+                step(&mut g, [ahead(t), pad(0)]);
+                if was.last() != Some(&g[0].me().action) {
+                    was.push(g[0].me().action);
+                }
+            }
+            if !was.windows(3).any(|w| w == [common::DASH[0], common::RUN, common::STOP]) {
+                bad.push(format!("{who}: runs from {apart} as {was:?}"));
+            }
+        }
         // two who play by themselves hit each other
         place(&mut g, 2.4);
         g.iter_mut().for_each(|g| g.set_cpu(true));

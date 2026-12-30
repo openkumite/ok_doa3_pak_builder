@@ -45,6 +45,10 @@ pub const SHAKE: u8 = 16;
 const LOW: f32 = 0.36;
 /// How far away a throw catches.
 const REACH: f32 = 1.15;
+/// The frame of the dash from which it turns into the run: its way is done.
+const DASHED: u16 = 11;
+/// A run ends this near the other.
+const CLOSE: f32 = 1.;
 /// How far away an attack reaches one who lies.
 const STAMP: f32 = 1.4;
 
@@ -54,6 +58,7 @@ mod common {
     pub const WALK: [u16; 2] = [1, 2];
     pub const DASH: [u16; 2] = [3, 4];
     pub const RUN: u16 = 5;
+    pub const STOP: u16 = 6;
     pub const CROUCH: [u16; 3] = [0xa, 0xb, 0xc];
     pub const SIDE: [u16; 2] = [0x30, 0x31];
     /// Ahead, up, back.
@@ -393,7 +398,7 @@ impl Player {
             return None;
         }
         match self.action {
-            common::RUN | 6 => None,
+            common::RUN | common::STOP => None,
             0..0x12 | 0x14 | 0x30..0x34 | 0xd0..0xd4 => Some(false),
             0x12..0x30 => Some(true),
             // (stances of their own)
@@ -683,7 +688,7 @@ impl Player {
     }
 
     /// One tick of the motion and of what follows it.
-    fn advance(&mut self, all: &[Fighter], toward: Vec2, danger: bool) {
+    fn advance(&mut self, all: &[Fighter], toward: Vec2, danger: bool, gap: f32) {
         let f = self.from(all);
         let last = self.frame;
         if self.still > 0 {
@@ -748,14 +753,11 @@ impl Player {
                     self.turn_into(all, Rise, common::RISE);
                 }
             }
-            Free => self.stand(all, toward, danger),
-            Step if over => {
-                let run = self.action == common::DASH[0] && self.ring.way().way == AHEAD;
-                self.settle(all, toward);
-                if run {
-                    self.act(all, Free, common::RUN);
-                }
+            Free => self.stand(all, toward, danger, gap),
+            Step if self.action == common::DASH[0] && self.frame >= DASHED && self.ring.way().way == AHEAD => {
+                self.act(all, Free, common::RUN);
             }
+            Step if over => self.settle(all, toward),
             Win => {}
             _ if over => {
                 self.frame = self.frame.min(length - 1);
@@ -773,7 +775,7 @@ impl Player {
         self.act(all, Free, if low { common::CROUCH[0] } else { common::STANCE });
         (self.face, self.juggled, self.lie, self.stun) = (toward, 0, 0, None);
     }
-    fn stand(&mut self, all: &[Fighter], toward: Vec2, danger: bool) {
+    fn stand(&mut self, all: &[Fighter], toward: Vec2, danger: bool, gap: f32) {
         self.face = toward;
         let held = self.ring.held();
         let Way { way, age, last, lasted, twice } = self.ring.way();
@@ -790,9 +792,13 @@ impl Player {
             (self.drift, self.pull) = (self.face * (AWAY[k] / AIR), PLAIN);
         } else if way & DOWN != 0 {
             self.go(all, Free, common::CROUCH[if ahead { 1 } else { 2 * usize::from(back) }]);
+        } else if self.action == common::STOP && !back && self.frame + 1 < self.from(all).length(self.motion) {
+        } else if self.action == common::RUN && !back {
+            if !ahead || gap < CLOSE {
+                self.act(all, Free, common::STOP);
+            }
         } else if twice && age < 3 && (way == AHEAD || way == BACK) {
             self.act(all, Step, common::DASH[usize::from(back)]);
-        } else if ahead && self.action == common::RUN {
         } else if ahead || back {
             self.go(all, Free, common::WALK[usize::from(back)]);
         } else if way == 0 && age == 1 && lasted < 7 && (last == UP || last == DOWN) {
@@ -1236,7 +1242,7 @@ impl Fight {
         let way = (edge - out - p.pos).normalize_or(-out);
         let from = p.pos;
         p.read(0, true);
-        p.advance(all, way, false);
+        p.advance(all, way, false, f32::MAX);
         let mut near = (p.pos - edge).dot(out) < 1.;
         if let Some(g) = &self.ground {
             let (at, stop) = g.keep(from, p.pos);
@@ -1758,7 +1764,7 @@ impl Fight {
         let script = p.from(all).script(p.motion);
         let thud = script.and_then(|s| s.of(op::FLOOR[1]).filter(|o| o.0 > 0).last());
         let thud = thud.map_or(Some(2), |o| (i32::from(o.0) > p.heard).then_some(o.1));
-        p.advance(all, way, danger);
+        p.advance(all, way, danger, gap);
         let dust = match (was, p.doing) {
             (Fall, Down | Hit) => Some(Fx::Body),
             (Jump | JumpAttack, Land) => Some(Fx::Land),
