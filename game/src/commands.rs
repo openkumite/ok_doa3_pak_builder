@@ -345,13 +345,13 @@ pub fn action(code: &[u8]) -> Option<u16> {
 }
 
 /// The first command of `set` that fits, read back from `ago` ticks ago.
-pub fn find(set: &[Vec<u8>], ring: &Ring, ago: i16, now: &Now) -> Option<u16> {
+pub fn find(set: &[Vec<u8>], ring: &Ring, ago: i16, now: &Now, can: impl Fn(u16) -> bool) -> Option<u16> {
     set.iter().find_map(|code| {
         let mut c = Cursor { ring, code, fail: false, kinds: 0, cur: ring.newest, budget: 0, elapsed: 0, pos: 0 };
         c.advance(ago);
         while !c.fail {
             match c.byte() {
-                ACT if !c.fail => return Some(c.word()),
+                ACT if !c.fail => return Some(c.word()).filter(|&n| can(n)),
                 op if !c.fail => c.step(op, now),
                 _ => {}
             }

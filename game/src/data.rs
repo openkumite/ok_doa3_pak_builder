@@ -8,9 +8,8 @@ use ok_doa3_converter::{
 };
 use serde::Deserialize;
 use std::{
-    cell::{OnceCell, RefCell},
     collections::HashMap,
-    rc::Rc,
+    sync::{Arc, Mutex, OnceLock, PoisonError},
 };
 
 /// What an action is, by its state in the disc's list.
@@ -51,6 +50,8 @@ pub struct Attack {
     pub reactions: Vec<u16>,
     /// Which kind of hold catches it; below 0 none.
     pub hold: i16,
+    /// 1 high, 2 middle, 3 low.
+    pub level: u8,
     pub damage: u16,
     /// The action that follows by itself when it hits.
     pub next: u16,
@@ -112,7 +113,7 @@ pub struct Common {
     /// it takes from that.
     pub gravities: Vec<[f32; 4]>,
     #[serde(skip)]
-    own: OnceCell<Motions>,
+    own: OnceLock<Motions>,
 }
 
 #[derive(Deserialize)]
@@ -146,9 +147,9 @@ pub struct Fighter {
     pub frames: Vec<[u16; 6]>,
     moves: HashMap<u16, Script>,
     #[serde(skip)]
-    pub common: Rc<Common>,
+    pub common: Arc<Common>,
     #[serde(skip)]
-    own: OnceCell<Motions>,
+    own: OnceLock<Motions>,
 }
 impl Default for Common {
     fn default() -> Self {
@@ -158,7 +159,7 @@ impl Default for Common {
             moves: HashMap::new(),
             launches: vec![],
             gravities: vec![],
-            own: OnceCell::new(),
+            own: OnceLock::new(),
         }
     }
 }
@@ -167,19 +168,25 @@ impl Default for Common {
 struct Motions {
     bytes: Vec<u8>,
     table: Vec<(u32, usize)>,
-    read: RefCell<HashMap<u16, Option<Rc<motion::Motion>>>>,
+    read: Mutex<HashMap<u16, Option<Arc<motion::Motion>>>>,
 }
 impl Motions {
-    fn open(file: &str) -> Self {
-        let bytes = sdk::file(&format!("assets/{file}")).unwrap_or_default();
+    fn new(bytes: Vec<u8>) -> Self {
         Self { table: motion::table(&bytes, false), bytes, read: Default::default() }
     }
-    fn get(&self, n: u16) -> Option<Rc<motion::Motion>> {
+    fn open(file: &str) -> Self {
+        Self::new(sdk::file(&format!("assets/{file}")).unwrap_or_default())
+    }
+    fn get(&self, n: u16) -> Option<Arc<motion::Motion>> {
         let read = || {
             let at = self.table.iter().find(|t| t.0 == u32::from(n))?.1;
-            motion::Motion::parse(&self.bytes, at).ok().map(Rc::new)
+            // (an empty slot points at the first motion)
+            if n != 0 && at == self.table[0].1 {
+                return None;
+            }
+            motion::Motion::parse(&self.bytes, at).ok().map(Arc::new)
         };
-        self.read.borrow_mut().entry(n).or_insert_with(read).clone()
+        self.read.lock().unwrap_or_else(PoisonError::into_inner).entry(n).or_insert_with(read).clone()
     }
 }
 
@@ -192,6 +199,15 @@ pub fn ground(face: Vec2, x: f32, z: f32) -> Vec2 {
 }
 
 impl Fighter {
+    /// Reads the motions with `read`, where the engine does not have this pack for its own.
+    pub fn open(&self, read: &dyn Fn(&str) -> Result<Vec<u8>>) -> Result<()> {
+        for (own, file) in [(&self.own, &self.motions), (&self.common.own, &self.common.motions)] {
+            if own.get().is_none() {
+                let _ = own.set(Motions::new(read(file)?));
+            }
+        }
+        Ok(())
+    }
     fn file(&self, n: u16) -> &Motions {
         if n < 0x2000 {
             self.own.get_or_init(|| Motions::open(&self.motions))
@@ -200,7 +216,17 @@ impl Fighter {
         }
     }
     pub fn action(&self, n: u16) -> Action {
-        self.actions.get(usize::from(n)).copied().unwrap_or(Action(0, 0, 255, 255))
+        let mut a = self.actions.get(usize::from(n)).copied().unwrap_or(Action(0, 0, 255, 255));
+        // (some holds of one height only have an empty motion: they look like the general one, with the same times)
+        if a.2 == state::HOLD && !self.has(a.0) {
+            let general = match n {
+                0x72..=0x75 => 0x70,
+                0x76..=0x77 => 0x71,
+                _ => n,
+            };
+            a.0 = self.actions[usize::from(general)].0;
+        }
+        a
     }
     pub fn frames(&self, n: u16) -> [u16; 6] {
         self.frames.get(usize::from(n)).copied().unwrap_or_default()
@@ -221,10 +247,14 @@ impl Fighter {
     pub fn has(&self, motion: u16) -> bool {
         self.file(motion).get(motion & 0x3ff).is_some()
     }
+    /// Some commands are left whose motion the disc does not have.
+    pub fn can(&self, action: u16) -> bool {
+        self.has(self.action(action).0)
+    }
     pub fn length(&self, motion: u16) -> u16 {
         self.file(motion).get(motion & 0x3ff).map_or(1, |m| m.frames.clamp(1, 60_000) as u16)
     }
-    fn sample(&self, motion: u16, frame: u16) -> [f64; motion::NUM_TRACKS] {
+    pub(crate) fn sample(&self, motion: u16, frame: u16) -> [f64; motion::NUM_TRACKS] {
         let file = self.file(motion);
         let Some(m) = file.get(motion & 0x3ff) else { return [0.; motion::NUM_TRACKS] };
         m.sample(&file.bytes, usize::from(frame).min(m.frames.saturating_sub(1)))
@@ -270,7 +300,7 @@ impl Fighter {
 
 /// Reads the manifest's list; every fighter gets the common data.
 pub fn link(all: &mut [Fighter], common: Common) -> Result<()> {
-    let common = Rc::new(common);
+    let common = Arc::new(common);
     for f in all {
         f.common = common.clone();
         f.costumes.first().with_context(|| format!("{} has no costume", f.name))?;

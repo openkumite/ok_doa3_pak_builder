@@ -1,14 +1,15 @@
 //! Matches with the disc's own moves, here or online, and a motion gallery.
+#![cfg_attr(not(feature = "game"), allow(dead_code))] // another pak takes only a part of it
 mod camera;
-mod cloth;
+pub mod cloth;
 mod commands;
-mod data;
-mod fight;
+pub mod data;
+pub mod fight;
 mod glb;
-mod ground;
+pub mod ground;
 mod online;
 mod ui;
-mod view;
+pub mod view;
 
 use anyhow::{Context, Result, ensure};
 use fight::{Cue, Event, Fight, Mode, Rules};
@@ -64,38 +65,38 @@ const CHOSEN: u16 = 0x23;
 const LEFT: u16 = 0x29;
 
 #[derive(Deserialize)]
-struct Catalog {
+pub struct Catalog {
     pack: String,
     format: u32,
     /// In the order of the disc's sheets of faces.
-    fighters: Vec<data::Fighter>,
+    pub fighters: Vec<data::Fighter>,
     common: Option<data::Common>,
-    arenas: Vec<Arena>,
-    pictures: Vec<Picture>,
+    pub arenas: Vec<Arena>,
+    pub pictures: Vec<Picture>,
     /// Of the menus' pictures (`ui::PICTURES`), once they are loaded.
     #[serde(skip)]
     sizes: Vec<[f32; 2]>,
-    music: Vec<Song>,
+    pub music: Vec<Song>,
 }
 #[derive(Deserialize)]
-struct Arena {
-    name: String,
-    id: String,
-    file: String,
-    floor: Floor,
-    light: Lights,
+pub struct Arena {
+    pub name: String,
+    pub id: String,
+    pub file: String,
+    pub floor: Floor,
+    pub light: Lights,
     falls: Option<ground::Falls>,
 }
 /// Towards each light and its color, the strongest first; the fog's color and from where to where it thickens.
 #[derive(Deserialize)]
-struct Lights {
-    ambient: [f32; 3],
-    lights: Vec<([f32; 3], [f32; 3])>,
-    fog: Option<([f32; 3], [f32; 2])>,
+pub struct Lights {
+    pub ambient: [f32; 3],
+    pub lights: Vec<([f32; 3], [f32; 3])>,
+    pub fog: Option<([f32; 3], [f32; 2])>,
 }
 impl Arena {
-    fn ground(&self) -> Result<std::rc::Rc<ground::Ground>> {
-        let mut g = ground::Ground::load(&self.floor)?;
+    fn ground(&self) -> Result<std::sync::Arc<ground::Ground>> {
+        let mut g = ground::Ground::open(&self.floor, &read(&self.floor.file)?)?;
         g.falls = self.falls.clone();
         g.drain = if self.id == "bos" { 60 } else { 0 };
         Ok(g.into())
@@ -103,8 +104,8 @@ impl Arena {
 }
 /// See the converter's `stage::Floor`.
 #[derive(Deserialize)]
-struct Floor {
-    file: String,
+pub struct Floor {
+    pub file: String,
     min: [f32; 2],
     step: f32,
     depth: usize,
@@ -112,29 +113,32 @@ struct Floor {
     walls: Vec<(f32, f32, f32, f32, u8)>,
     start: [f32; 2],
     /// How high it is there.
-    high: f32,
+    pub high: f32,
     turn: f32,
 }
 fn read(file: &str) -> Result<Vec<u8>> {
     sdk::file(&format!("assets/{file}")).with_context(|| format!("Missing {file}"))
 }
 #[derive(Deserialize)]
-struct Picture {
-    name: String,
-    file: String,
+pub struct Picture {
+    pub name: String,
+    pub file: String,
 }
 #[derive(Deserialize)]
-struct Song {
-    name: String,
-    file: String,
+pub struct Song {
+    pub name: String,
+    pub file: String,
     #[serde(rename = "loop")]
-    repeat: Option<[f64; 2]>,
+    pub repeat: Option<[f64; 2]>,
 }
 
 impl Catalog {
     fn load() -> Result<Self> {
-        let bytes = sdk::file("assets/manifest.json").context("Missing converter manifest")?;
-        let mut data: Self = serde_json::from_slice(&bytes)?;
+        Self::parse(&sdk::file("assets/manifest.json").context("Missing converter manifest")?)
+    }
+    /// The converter's `manifest.json`.
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        let mut data: Self = serde_json::from_slice(bytes)?;
         ensure!(
             data.pack == "doa3" && data.format == 4 && data.fighters.len() == 18 && !data.arenas.is_empty(),
             "Rebuild this pak from the disc"
@@ -152,6 +156,24 @@ impl Catalog {
         let known = |id: &str| STAGES.iter().any(|s| s.2.contains(&id));
         let own = |id: &str| if ids.is_empty() { !known(id) } else { ids.contains(&id) };
         (0..self.arenas.len()).filter(|&i| own(&self.arenas[i].id)).collect()
+    }
+    /// A fighter's face and an arena's picture: the disc's picture and the part of it. The last fighter has none
+    /// (`view::face`), and arenas that no stage has neither.
+    pub fn face(&self, id: usize) -> Option<(&str, [u32; 4])> {
+        let &(cell, left) = ui::FACES.get(id)?;
+        let at = [80 * (cell as u32 % 3) + left as u32, 48 * (cell as u32 / 3 % 2), 60, 48];
+        Some((self.picture(&format!("chr{}", cell / 6))?, at))
+    }
+    pub fn card(&self, arena: &Arena) -> Option<(&str, [u32; 4])> {
+        let [sheet, u, v] = STAGES[self.stage(arena)?].1;
+        Some((self.picture(&format!("stg{sheet}"))?, [90 * u as u32, 64 * v as u32, 90, 64]))
+    }
+    fn picture(&self, name: &str) -> Option<&str> {
+        Some(&self.pictures.iter().find(|p| p.name == name)?.file)
+    }
+    /// Which of the stage select's an arena belongs to.
+    pub fn stage(&self, arena: &Arena) -> Option<usize> {
+        STAGES.iter().position(|s| s.2.contains(&arena.id.as_str()))
     }
     fn model(&self, p: Pick) -> &String {
         &self.fighters[p.id].costumes[p.costume]
@@ -675,6 +697,7 @@ impl Game for App {
         }
     }
 }
+#[cfg(feature = "game")]
 sdk::game!(App);
 
 #[cfg(test)]

@@ -267,7 +267,7 @@ dependencies = [
 
 [[package]]
 name = "doa3_pak"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -277,6 +277,7 @@ dependencies = [
  "kumite_pak",
  "kumite_sdk",
  "ok_doa3_converter",
+ "ok_pak_common",
  "postcard",
  "serde",
  "serde_json",
@@ -762,10 +763,11 @@ dependencies = [
 
 [[package]]
 name = "ok_doa3_pak_builder"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "kumite_pak",
+ "ok_converter_common",
  "ok_doa3_converter",
  "ok_pak_common",
  "serde_json",

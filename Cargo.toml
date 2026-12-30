@@ -3,7 +3,7 @@ members = ["game"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -43,6 +43,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 anyhow.workspace = true
+ok_converter_common = { git = "https://github.com/openkumite/ok_converter_common", branch = "main", default-features = false }
 ok_doa3_converter.workspace = true
 ok_pak_common = { git = "https://github.com/openkumite/ok_pak_common", branch = "main", features = ["builder"] }
 

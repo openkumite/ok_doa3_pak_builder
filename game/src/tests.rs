@@ -23,7 +23,7 @@ fn commands_are_matched_back_in_time() {
     };
     let ask = |code: &[u8], r: &Ring, now: Now| {
         let (ago, _) = r.press(12)?;
-        commands::find(&[code.to_vec()], r, ago, &now)
+        commands::find(&[code.to_vec()], r, ago, &now, |_| true)
     };
     let idle = Now::default();
     // forward and punch; forward, forward and kick within 10 ticks
@@ -246,9 +246,6 @@ fn a_real_pak() -> Result<()> {
             }
         }
         let all = &app.data.fighters;
-        for (i, a) in all[id].actions.iter().enumerate() {
-            assert!(a.2 > 16 || a.2 == 0 || a.2 == 13 || all[id].has(a.0), "{} {i:x} has no motion", all[id].name);
-        }
         let mut f = Fight::new(Mode::Demo, &[id, (id + 1) % count], Rules::default());
         let mut arena = &app.data.arenas[id % app.data.arenas.len()];
         f.stand(arena.ground()?);
@@ -262,6 +259,10 @@ fn a_real_pak() -> Result<()> {
                 assert_eq!(ground.free(from, p.pos), 1., "{id} goes through a wall at {}", p.pos);
             }
             assert!(f.camera.eye.is_finite() && f.camera.target.is_finite());
+            // (some actions have none on the disc)
+            for p in &f.players {
+                assert!(p.from(all).has(p.motion), "{} {:x}: no motion {:x}", all[p.fighter].name, p.action, p.motion);
+            }
             match event {
                 Event::Drop => {
                     let falls = arena.falls.as_ref().context("nothing below")?;

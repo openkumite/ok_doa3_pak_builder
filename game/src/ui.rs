@@ -174,7 +174,7 @@ const STYLES: [Option<usize>; 18] = [
     None,
 ];
 /// Each fighter's face: its cell on the three sheets of 3 x 2, and where it begins in that.
-const FACES: [(usize, f32); 17] = [
+pub const FACES: [(usize, f32); 17] = [
     (0, 8.),
     (1, 13.),
     (2, 10.),

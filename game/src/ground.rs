@@ -81,8 +81,15 @@ impl Ground {
             drain: 0,
         })
     }
-    pub fn load(f: &Floor) -> Result<Self> {
-        let mut g = Self::new(f, &crate::read(&f.file)?).with_context(|| f.file.clone())?;
+    /// With a line to fight along that the camera sees.
+    pub fn open(f: &Floor, heights: &[u8]) -> Result<Self> {
+        let mut g = Self::new(f, heights).with_context(|| f.file.clone())?;
+        g.turn();
+        Ok(g)
+    }
+    /// Turns the line about the start.
+    pub fn turn(&mut self) {
+        let g = self;
         // the disc's way to stand, unless a wall is where the camera wants to be
         let blind = |way: f32| {
             let line = Vec2::from_angle(way).rotate(g.line);
@@ -94,7 +101,6 @@ impl Ground {
         let ways = [0., 0.4, -0.4, 0.8, -0.8, 1.2, -1.2, 1.6, -1.6, 2.2, -2.2, 3.1];
         let way = ways.into_iter().min_by(|a, b| blind(*a).total_cmp(&blind(*b))).unwrap_or(0.);
         g.line = Vec2::from_angle(way).rotate(g.line);
-        Ok(g)
     }
     pub fn height(&self, p: Vec2) -> f32 {
         let q = (p - self.min) / self.step;
