@@ -344,6 +344,10 @@ fn walls_at_a_slant() -> Result<()> {
                 f.stand(ground.clone());
                 f.phase = Phase::Play;
                 let Some(out) = f.throw_along(all, n, turn, 1. + (n % 2) as f32 * 0.2, n % 4 < 2) else { continue };
+                // (in the small ones the other would be in the way)
+                if f.players[0].pos.distance(f.players[1].pos) < 2.5 {
+                    continue;
+                }
                 let life = f.players[0].hp;
                 let slants = [0x427d, 0x427e, 0x427f, 0x4280].map(|r| all[n % all.len()].reaction(r).map(|r| r.0));
                 for _ in 0..30 {
@@ -876,5 +880,31 @@ fn reactions_have_motions() -> Result<()> {
     println!("{count} reactions, {} without a motion", none.len());
     // (the disc really has none for this one)
     assert!(count > 30_000 && none.iter().all(|n| n.2 == 0x42b9), "{none:x?}");
+    Ok(())
+}
+/// Those who fight do not stand in each other.
+#[test]
+fn bodies_stay_apart() -> Result<()> {
+    let Some(app) = open()? else { return Ok(()) };
+    let all = &app.data.fighters;
+    // ticks with the hips nearer than each of these, and all
+    let mut near = [0; 6];
+    for n in 0..all.len() {
+        let mut f = Fight::new(Mode::Watch, &[n, (n + 5) % all.len()], Rules::default());
+        f.phase = Phase::Play;
+        for _ in 0..60 * 30 {
+            f.tick(all, &Input::default());
+            let [a, b] = [&f.players[0], &f.players[1]];
+            use fight::Doing::{Down, Throw, Thrown};
+            if [a, b].iter().all(|p| !matches!(p.doing, Down | Throw | Thrown)) {
+                let far = a.pos.distance(b.pos);
+                for (count, d) in near.iter_mut().zip([0.2, 0.3, 0.4, 0.5, 0.6, f32::MAX]) {
+                    *count += u32::from(far < d);
+                }
+            }
+        }
+    }
+    println!("{near:?}");
+    ensure!(near[5] > 10000 && near[1] * 50 < near[5], "{near:?}");
     Ok(())
 }
