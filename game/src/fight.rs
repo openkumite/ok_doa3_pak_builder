@@ -525,7 +525,7 @@ impl Player {
         self.fresh = 0;
         self.doing = doing;
         self.motion = motion;
-        self.frame = 0;
+        self.frame = all[self.fighter].begin(motion);
         self.struck = 0;
         self.owed.clear();
         self.against = None;
@@ -743,6 +743,7 @@ impl Player {
         // an attack in a jump is the same jump, with the attack in it
         let at = if doing == JumpAttack { self.frame.min(f.frames(action)[0].saturating_sub(3)) } else { 0 };
         self.act(all, doing, action);
+        let at = at.max(self.frame);
         self.frame = at;
         self.heard = i32::from(at) - 1;
         self.since = 0;
@@ -775,7 +776,7 @@ impl Player {
         };
         let posing = self.doing == Win && self.motion >= 650;
         if self.looped() && over && !posing {
-            (self.frame, self.heard) = (0, -1);
+            (self.frame, self.heard) = (f.begin(self.motion), -1);
         }
         if self.doing == Attack {
             let [start, .., home] = f.frames(self.action);
@@ -1696,7 +1697,8 @@ impl Fight {
         // both motions are in the attacker's space
         let place = a.pos - ground(a.face, f.root(a.motion, 0).x, f.root(a.motion, 0).z);
         b.was = Some(b.seen(all));
-        (b.lent, b.doing, b.action, b.motion, b.frame, b.fresh) = (Some(a.fighter), Thrown, NONE, victim, 0, 0);
+        (b.lent, b.doing, b.action, b.motion, b.frame, b.fresh) =
+            (Some(a.fighter), Thrown, NONE, victim, f.begin(victim), 0);
         b.leaned = true;
         let root = f.root(victim, 0);
         b.face = a.face;
@@ -1756,10 +1758,10 @@ impl Fight {
             Some(n) => {
                 // (the one at a wall has the three in a row)
                 let n = if a.action == p.act { n } else { a.action + 2 };
-                let motion = Some(f.motion(n, Some(k))).filter(|&m| f.has(m)).or_else(|| f.next_motion(b.motion));
-                let Some(motion) = motion else { return true };
+                let motion = Some(f.motion(n, Some(k))).filter(|&m| m != f.action(n).0);
+                let Some(motion) = motion.or_else(|| f.next_motion(b.motion)) else { return true };
                 mate.play(all, Throw, motion);
-                mate.lent = Some(lent);
+                (mate.lent, mate.frame) = (Some(lent), f.begin(motion));
                 // (where they come from is in the second frame: the first is of nothing)
                 mate.advance(all, a.face, false, 0.);
                 None
@@ -1988,11 +1990,16 @@ impl Fight {
         self.hurt(j, blow.damage);
         self.players[j].countered = counter;
         let r = blow.reaction;
-        if !g.has(r.0) {
+        let from = if blow.theirs { f } else { g };
+        if !from.has(r.0) {
             return none;
         }
         let p = &mut self.players[j];
         p.react(all, Hit, r, blow.ticks);
+        if blow.theirs {
+            (p.lent, p.frame) = (Some(a.fighter), from.begin(r.0));
+        }
+        p.mirrored = blow.mirrored;
         p.met = p.pos;
         p.stun = (r.1 == state::STUN).then_some((blow.stun.0, blow.stun.1, if r.2 == 255 { 7 } else { r.2.into() }));
         p.face = if blow.behind { a.face } else { -a.face };
@@ -2560,6 +2567,9 @@ impl Fight {
 /// What an attack does to the one it meets.
 struct Blow {
     reaction: Reaction,
+    /// It is one of the attacker's own; it is mirrored.
+    theirs: bool,
+    mirrored: bool,
     /// How long it keeps them busy; none: as long as the reaction's motion.
     ticks: Option<i16>,
     guarded: bool,
@@ -2584,7 +2594,14 @@ fn blow(all: &[Fighter], a: &Player, b: &Player, hp: Option<u16>) -> Option<Blow
     let (f, g) = (&all[a.fighter], &all[b.fighter]);
     let attack = f.attack(a.action)?;
     let back = usize::from(a.face.dot(b.face) > 0.3);
-    let reaction = |k: usize| g.reaction(*attack.reactions.get(k)?);
+    let hips = b.from(all).root(b.motion, b.frame).y;
+    // (the reaction, whether it is the attacker's, and whether it is mirrored)
+    let reaction = |k: usize| {
+        let id = sided(*attack.reactions.get(k)?, k, attack.side, b.height + hips);
+        let theirs = id >= react::THEIRS;
+        let r = if theirs { f } else { g }.reaction(id)?;
+        Some((r, theirs, r.4 && id >= react::PAIRS && attack.side == 2))
+    };
     // how long the attacker is busy yet
     let [_, active, recovery, ..] = f.frames(a.action);
     let busy = |k: usize| (active + recovery) as i16 - 1 - attack.less[k];
@@ -2592,8 +2609,10 @@ fn blow(all: &[Fighter], a: &Player, b: &Player, hp: Option<u16>) -> Option<Blow
     let low = b.crouching() || (b.doing == Blocked && b.low);
     let kind = b.counter(all, a.face);
     let behind = back == 1;
-    let of = |reaction| Blow {
+    let of = |(reaction, theirs, mirrored)| Blow {
         reaction,
+        theirs,
+        mirrored,
         ticks: Some(busy(0)),
         guarded: true,
         low,
@@ -2605,14 +2624,14 @@ fn blow(all: &[Fighter], a: &Player, b: &Player, hp: Option<u16>) -> Option<Blow
     };
     if guards && !behind {
         let k = react::GUARD + if low { react::CROUCH } else { 0 };
-        if let Some(r) = reaction(k).filter(|r| r.1 == state::GUARD) {
+        if let Some(r) = reaction(k).filter(|r| r.0.1 == state::GUARD) {
             return Some(of(r));
         }
     }
     let counter = kind.any();
     let air = b.airborne() || b.height > 0.1;
     let first = if air {
-        react::AIR
+        react::AIR + back
     } else {
         back + if low { react::CROUCH } else { react::STAND } + if counter { react::COUNTER } else { 0 }
     };
@@ -2634,25 +2653,29 @@ fn blow(all: &[Fighter], a: &Player, b: &Player, hp: Option<u16>) -> Option<Blow
     };
     let damage = scaled(attack.damage, scale);
     // the last blow throws off the feet, and too many in one stun
-    let falls = |r: &Reaction| r.3 != 255 || g.root(r.0, g.length(r.0) - 1).y < LOW;
+    let whose = |theirs: bool| if theirs { f } else { g };
+    let falls = |&(r, theirs, _): &(Reaction, bool, bool)| {
+        r.3 != 255 || whose(theirs).root(r.0, whose(theirs).length(r.0) - 1).y < LOW
+    };
     let (sum, high) = b.stun.map_or((0, kind == Counter::High), |s| (s.0, s.1));
     let sum = sum + damage;
-    if (hp.is_some_and(|hp| hp <= damage) || (r.1 == state::STUN && sum >= STUNNED[usize::from(high)]))
+    if (hp.is_some_and(|hp| hp <= damage) || (r.0.1 == state::STUN && sum >= STUNNED[usize::from(high)]))
         && !falls(&r)
-        && let Some(other) = reaction(react::AIR)
+        && let Some(other) = reaction(react::AIR + back)
     {
         r = other;
     }
     // (the disc has no motion for some falls: they look like the usual one, and carry as far as they say)
-    if !g.has(r.0)
+    if !whose(r.1).has(r.0.0)
         && let Some(o) = g.reaction(common::FALLS[usize::from(air)])
     {
-        r = if r.3 == 255 { o } else { Reaction(o.0, r.1, r.2, r.3) };
+        r = (if r.0.3 == 255 { o } else { Reaction(o.0, r.0.1, r.0.2, r.0.3, false) }, false, false);
     }
+    let hit = of(r);
+    let (r, h) = (r.0, whose(r.1));
     // (light ones last as the attack says; stuns, spins and falls as their motions do)
     let light = r.1 == state::FALL && first < react::AIR && attack.reactions[first] < 0x40fa && r.3 == 255;
-    let start = g.root(r.0, 0).y;
-    let hips = b.from(all).root(b.motion, b.frame).y;
+    let start = h.root(r.0, 0).y;
     // (some motions lie from their first frame: a launch lifts them)
     let launch = (air || start < LOW || r.3 != 255).then(|| {
         let launch = g.common.launches.get(usize::from(r.3)).copied().unwrap_or((0x2000, 0.075, 0));
@@ -2674,7 +2697,20 @@ fn blow(all: &[Fighter], a: &Player, b: &Player, hp: Option<u16>) -> Option<Blow
         }
     });
     let ticks = light.then(|| busy(1) + if counter { 3 } else { 0 });
-    Some(Blow { ticks, guarded: false, damage, stun: (sum, high), launch, ..of(r) })
+    Some(Blow { ticks, guarded: false, damage, stun: (sum, high), launch, ..hit })
+}
+
+/// Which reaction it is for a blow from `side` that finds the other's hips so `high`; `k`: its place in the attack's list
+/// (0xB0050, 0xB3DB0).
+fn sided(id: u16, k: usize, side: u8, high: f32) -> u16 {
+    let behind = k == react::AIR + 1;
+    match id {
+        // near the floor there is no room for the whole fall
+        0x4180 | 0x4181 if k >= react::AIR && high <= 0.4 => 0x4182 + u16::from(behind),
+        0x41a6 | 0x41a7 if k >= react::AIR && high <= 0.8 => 0x41a8 + u16::from(behind),
+        ..react::PAIRS => id + u16::from(side == if matches!(k, 1 | 4 | 6 | 9) { 1 } else { 2 }),
+        _ => id,
+    }
 }
 
 /// How a hit of this damage flashes.
@@ -2740,4 +2776,18 @@ fn touch(all: &[Fighter], a: &Player, b: &Player, parts: usize) -> Option<Vec3> 
             (near.distance(at) < r + thick).then(|| at.lerp(near, 0.5))
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_side_and_the_height_choose_the_reaction() {
+        assert_eq!([0, 1, 2].map(|side| sided(0x4168, react::STAND, side, 1.)), [0x4168, 0x4168, 0x4169]);
+        assert_eq!([0, 1, 2].map(|side| sided(0x4168, react::STAND + 1, side, 1.)), [0x4168, 0x4169, 0x4168]);
+        assert_eq!([1.5, 0.3].map(|high| sided(0x4180, react::AIR, 2, high)), [0x4180, 0x4182]);
+        assert_eq!([1.5, 0.7].map(|high| sided(0x41a7, react::AIR + 1, 0, high)), [0x41a7, 0x41a9]);
+        assert_eq!(sided(NONE, react::GUARD, 2, 1.), NONE);
+    }
 }

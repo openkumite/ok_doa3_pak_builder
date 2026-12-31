@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     camera::{Camera, Shot},
     commands::{AHEAD, BACK, F, K, Now, P, Ring},
-    data::Bones,
+    data::{Bones, react},
     fight::{Doing, LIFE, Phase, mirrored},
 };
 use glam::{EulerRot, Quat, Vec2, Vec3};
@@ -851,4 +851,30 @@ fn mirrored_twice_is_the_same() {
     for (a, b) in mirrored(&m, pos, face).iter().zip(&b) {
         assert!(a.0.dot(b.0).abs() > 0.9999 && a.1.distance(b.1) < 1e-4);
     }
+}
+
+/// Every reaction an attack asks for has a motion, whichever side it comes from.
+#[test]
+fn reactions_have_motions() -> Result<()> {
+    let Some(player) = open()? else { return Ok(()) };
+    let all = &player.data.fighters;
+    let (mut count, mut none) = (0, vec![]);
+    for (f, g) in all.iter().zip(all.iter().cycle().skip(1)) {
+        for (n, a) in f.attacks.iter().enumerate() {
+            for &id in &a.reactions {
+                for id in [id, id + u16::from(id < react::PAIRS)] {
+                    let h = if id >= react::THEIRS { f } else { g };
+                    let Some(r) = h.reaction(id) else { continue };
+                    count += 1;
+                    if !h.has(r.0) {
+                        none.push((f.name.as_str(), n, id, r.0));
+                    }
+                }
+            }
+        }
+    }
+    println!("{count} reactions, {} without a motion", none.len());
+    // (the disc really has none for this one)
+    assert!(count > 30_000 && none.iter().all(|n| n.2 == 0x42b9), "{none:x?}");
+    Ok(())
 }
