@@ -276,6 +276,8 @@ struct Session {
     arena: usize,
     /// Where the fight has fallen to.
     below: Option<usize>,
+    /// Drawn for each fight: which of several arenas below it is.
+    lot: u32,
     bout: usize,
     /// Ticks of all the bouts so far.
     clock: u32,
@@ -341,6 +343,7 @@ impl Default for Session {
             part: 0,
             arena: 0,
             below: None,
+            lot: 0,
             bout: 0,
             clock: 0,
             game: None,
@@ -463,14 +466,20 @@ impl Session {
         let any = (self.time as usize + 7 * self.picks[0].id + self.arena * 5 + 1) % data.arenas.len();
         self.arena = self.part.checked_sub(first).and_then(|i| parts.get(i).copied()).unwrap_or(any);
     }
+    /// The arena one falls into from here.
+    fn next(&self, data: &Catalog) -> Result<Option<usize>> {
+        let Some(falls) = &data.arenas[self.place(data)].falls else { return Ok(None) };
+        let to = &falls.to[self.lot as usize % falls.to.len()];
+        data.arenas.iter().position(|a| a.id == *to).with_context(|| format!("no arena {to}")).map(Some)
+    }
     /// The fight goes on in the arena below.
     fn drop(&mut self, data: &Catalog) -> Result<()> {
-        let falls = data.arenas[self.place(data)].falls.as_ref().context("nothing below")?;
-        let to = &falls.to[self.time as usize % falls.to.len()];
-        let next = data.arenas.iter().position(|a| a.id == *to).with_context(|| format!("no arena {to}"))?;
+        let next = self.next(data)?.context("nothing below")?;
+        let damage = data.arenas[self.place(data)].falls.as_ref().map_or(0, |f| f.damage);
         self.below = Some(next);
+        self.lot = self.lot.rotate_right(5);
         if let Some(f) = &mut self.game {
-            f.land(&data.fighters, data.arenas[next].ground()?, falls.damage);
+            f.land(&data.fighters, data.arenas[next].ground()?, damage);
         }
         Ok(())
     }
@@ -541,6 +550,7 @@ impl Session {
         }
         // (over the net all computers need the same: how long this page has been open, not since when they are on)
         fight.seed ^= if self.online.open { self.time } else { sdk::random() as u32 };
+        self.lot = fight.seed;
         // (two people here share the keyboard)
         let people = fight.com[..fight.players.len()].iter().filter(|c| !**c).count();
         let share = people > 1 && mode != Mode::Practice && !self.online.open;

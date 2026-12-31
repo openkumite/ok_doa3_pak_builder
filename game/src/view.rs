@@ -6,7 +6,7 @@ use crate::{
     camera::FOV,
     cloth::Garments,
     data::Bones,
-    fight::{Fx, PUFFS, Puff, SHAKE},
+    fight::{Fx, PUFFS, Phase, Puff, SHAKE},
     glb::{Extra, Info},
     ground::Post,
     read,
@@ -400,6 +400,8 @@ pub struct Model {
     pub parts: Vec<Part>,
     /// Until they are sent. The first is white, for surfaces without one.
     pub pictures: Vec<Picture>,
+    /// Those of a fighter that are to be made finer yet, the last first; until then they are sent as they are.
+    rough: Vec<usize>,
     materials: Vec<u32>,
     pub skins: Vec<Vec<(usize, Mat4)>>,
     garments: Garments,
@@ -436,8 +438,8 @@ impl Drop for Model {
 }
 
 impl Model {
-    /// Reads a model and sends it to the engine.
-    fn load(file: &str, slot: usize, polish: Option<(f32, f32)>, floor: Option<f32>) -> Result<Self> {
+    /// Reads a model for this slot; `send` gives it to the engine.
+    fn open(file: &str, slot: usize, polish: Option<(f32, f32)>, floor: Option<f32>) -> Result<Self> {
         let mut this = Self::on(file, &read(file)?, (1..PIECES).contains(&slot), polish, floor)?;
         let base = slot as u32 * PER_SLOT;
         if slot == 0 {
@@ -448,13 +450,20 @@ impl Model {
                 q.measure(&this.data);
             }
         }
-        for (i, (size, rgba)) in this.pictures.drain(..).enumerate() {
-            let filter = if i == 0 { Filter::Sharp } else { Filter::Smooth };
-            ensure!(scene::material(base + i as u32, size, filter, &rgba), "Cannot load a picture of {file}");
-            this.materials.push(base + i as u32);
-        }
         for q in &mut this.parts {
             (q.id, q.texture) = (q.id + base, q.texture + base);
+        }
+        Ok(this)
+    }
+    fn send(&mut self, slot: usize) -> Result<()> {
+        let (file, base) = (&self.file, slot as u32 * PER_SLOT);
+        self.materials.clear();
+        for (i, (size, rgba)) in self.pictures.iter().enumerate() {
+            let filter = if i == 0 { Filter::Sharp } else { Filter::Smooth };
+            ensure!(scene::material(base + i as u32, *size, filter, rgba), "Cannot load a picture of {file}");
+            self.materials.push(base + i as u32);
+        }
+        for q in &mut self.parts {
             let changes = !q.source.is_empty();
             let sent = scene::mesh(q.id, q.texture, q.surface, changes, &q.vertices, &q.indices);
             ensure!(sent, "Rejected mesh in {file}");
@@ -463,9 +472,28 @@ impl Model {
                 let sent = scene::mesh(q.id + FAINT, q.texture, Surface::Translucent, true, &clear, &q.indices);
                 ensure!(sent, "Rejected mesh in {file}");
             }
-            q.indices = vec![];
+            // (with finer pictures it is sent once more)
+            if self.rough.is_empty() {
+                q.indices = vec![];
+            }
         }
-        Ok(this)
+        if self.rough.is_empty() {
+            self.pictures = vec![];
+        }
+        Ok(())
+    }
+    /// Makes up to `most` of the pictures finer; true with the last.
+    fn refine(&mut self, most: usize) -> bool {
+        for _ in 0..most {
+            let Some(i) = self.rough.pop() else { return false };
+            let (size, rgba) = &mut self.pictures[i];
+            *rgba = finer(rgba, size.map(|s| s as usize));
+            *size = size.map(|s| 2 * s);
+            if self.rough.is_empty() {
+                return true;
+            }
+        }
+        false
     }
 
     /// `actor`: a fighter; `polish`: how high the floor that mirrors is, and how much.
@@ -488,6 +516,7 @@ impl Model {
             data,
             parts: vec![],
             pictures: vec![([1, 1], vec![255; 4])],
+            rough: vec![],
             materials: vec![],
             skins,
             garments: Garments::default(),
@@ -503,11 +532,10 @@ impl Model {
         };
         let m = &mut this.data;
         let skins: Vec<bool> = m.images.iter().map(|im| actor && skin(&im.rgba)).collect();
-        for mut im in m.images.drain(..) {
+        for im in m.images.drain(..) {
             // (the fighters' are 128 wide or less, and seen from near)
             if actor && (8..=512).contains(&im.width) && (8..=512).contains(&im.height) {
-                im.rgba = finer(&im.rgba, [im.width as usize, im.height as usize]);
-                (im.width, im.height) = (2 * im.width, 2 * im.height);
+                this.rough.push(this.pictures.len());
             }
             this.pictures.push(([im.width, im.height], im.rgba));
         }
@@ -1115,9 +1143,16 @@ pub fn rim(s: &mut Scene) {
     }
 }
 
+/// How high the arena's floor that mirrors is, and how much it does.
+fn polish(arena: &Arena) -> Option<(f32, f32)> {
+    POLISHED.iter().find(|p| p.0 == arena.id).map(|p| (arena.floor.high, p.1))
+}
+
 #[derive(Default)]
 pub(crate) struct View {
     slots: [Option<Model>; SLOTS],
+    /// Of the arena below, read when a round starts: where one falls into it there is no time to.
+    below: Vec<Model>,
     seen: Seen,
 }
 impl View {
@@ -1131,12 +1166,48 @@ impl View {
         polish: Option<(f32, f32)>,
         floor: Option<f32>,
     ) -> Result<&mut Model> {
+        self.model_soon(slot, file, polish, floor, usize::MAX)
+    }
+    /// `fine`: how many of a fighter's pictures are made finer now.
+    fn model_soon(
+        &mut self,
+        slot: usize,
+        file: &str,
+        polish: Option<(f32, f32)>,
+        floor: Option<f32>,
+        fine: usize,
+    ) -> Result<&mut Model> {
         let entry = &mut self.slots[slot];
         if entry.as_ref().is_none_or(|m| m.file != file) {
             *entry = None;
-            *entry = Some(Model::load(file, slot, polish, floor)?);
+            let mut m = match self.below.iter().position(|m| m.file == file) {
+                Some(i) => self.below.swap_remove(i),
+                None => Model::open(file, slot, polish, floor)?,
+            };
+            m.refine(fine);
+            m.send(slot)?;
+            *entry = Some(m);
+        } else if let Some(m) = entry
+            && m.refine(fine)
+        {
+            m.send(slot)?;
         }
         entry.as_mut().context("Missing model")
+    }
+    /// Reads the arena one can fall into from here.
+    fn look_below(&mut self, data: &Catalog, g: &Session) -> Result<()> {
+        let next = g.next(data)?.map(|i| &data.arenas[i]);
+        let files: Vec<_> = next.iter().flat_map(|a| [Some(&a.file), a.pieces.as_ref()]).flatten().collect();
+        self.below.retain(|m| files.contains(&&m.file));
+        let Some(a) = next else { return Ok(()) };
+        for (slot, file) in [0, PIECES].into_iter().zip(files) {
+            let held = self.below.iter().chain(self.slots.iter().flatten()).any(|m| m.file == *file);
+            if !held {
+                let (polish, floor) = if slot == 0 { (polish(a), Some(a.floor.high)) } else { (None, None) };
+                self.below.push(Model::open(file, slot, polish, floor)?);
+            }
+        }
+        Ok(())
     }
     pub fn draw(&mut self, data: &Catalog, g: &Session, aspect: f32) -> Result<Scene> {
         const { assert!(BONE_NAMES.len() == NBONES) };
@@ -1150,7 +1221,7 @@ impl View {
         s.tick = g.game.as_ref().map_or(g.age, |f| f.ticks);
         let mut toward = dir;
         let arena = &data.arenas[g.place(data)];
-        let polish = POLISHED.iter().find(|p| p.0 == arena.id).map(|p| (arena.floor.high, p.1));
+        let polish = polish(arena);
         if !matches!(g.page, Page::Select(_)) {
             toward = light(&mut s, arena);
             s.mirror = polish.map(|p| p.0);
@@ -1228,7 +1299,7 @@ impl View {
                 bones.iter_mut().for_each(|b| b.1 += by);
                 // (nobody reaches into the other's box: the edge is under the page between them)
                 let between = if i % 2 == 0 { [f32::MIN, 0.] } else { [0., f32::MAX] };
-                self.model(i % 4 + 1, file, None)?.act_between(&mut s, &bones, by.y, between)?;
+                self.model_soon(i % 4 + 1, file, None, None, 1)?.act_between(&mut s, &bones, by.y, between)?;
             }
         } else {
             let t = g.age as f32 * 0.003;
@@ -1265,6 +1336,11 @@ impl View {
                 None => self.slots[PIECES] = None,
             }
             self.seen = seen;
+            match &g.game {
+                Some(f) if matches!(f.phase, Phase::Ready(_)) => self.look_below(data, g)?,
+                Some(_) => {}
+                None => self.below.clear(),
+            }
             s.meshes.extend(fighters);
             puffs(&mut s, g.game.as_ref().map_or(&[], |f| &f.puffs), &mut clear);
             s.meshes.extend(clear);
