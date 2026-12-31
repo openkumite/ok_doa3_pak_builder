@@ -61,7 +61,10 @@ impl Camera {
         // (from the other side they look as good, from behind one of them they do not)
         let cost = |t: &f32| {
             let off = (t - s.turn).abs();
-            (0.8 - free(*t)).max(0.) * 8. + off.min(PI - off).abs() * 0.5 + (t - self.turn).abs() + 4. * t.sin().powi(4)
+            (0.8 - free(*t)).max(0.) * 8.
+                + off.min(PI - off).abs() * 0.5
+                + (t - self.turn).abs() * 0.4
+                + 4. * t.sin().powi(4)
         };
         let goal = ways.min_by(|a, b| cost(a).total_cmp(&cost(b))).unwrap_or(s.turn);
         self.turn = if self.set { self.turn + ((goal - self.turn) * 0.08).clamp(-0.05, 0.05) } else { goal };

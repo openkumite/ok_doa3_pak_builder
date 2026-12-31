@@ -265,9 +265,12 @@ impl Guest {
         self.pose(at, forward);
         let data = self.data.clone();
         let f = self.fighter();
-        let pose = f.first(25, state::TAUNT).filter(|&a| f.has(f.action(a).0)).unwrap_or(common::STANCE);
-        let long = f.length(f.action(pose).0);
-        self.fight.players[0].act(&data.all, Win, pose);
+        let poses = f.poses();
+        let pose = poses.get(self.fight.random(poses.len())).copied();
+        let motion = pose.unwrap_or_else(|| self.fighter().action(common::STANCE).0);
+        let long = self.fighter().length(motion);
+        self.fight.players[0].play(&data.all, Win, motion);
+        self.fight.players[0].action = common::STANCE;
         self.fight.players[0].was = None;
         u32::from(long) + 30
     }
@@ -291,8 +294,9 @@ impl Guest {
                 Cue::Common(NONE) => {}
                 Cue::Common(id) => self.calls.push((format!("fight_se_{id:03}"), LOUD[0])),
                 Cue::Voice(0, id) => self.calls.push((format!("{voice}_{id:03}"), LOUD[1])),
+                Cue::Speech(0, id) => self.calls.push((format!("line_{id:03}"), LOUD[1])),
                 // (the other's voice is of their own game)
-                Cue::Voice(..) | Cue::Line(_) => {}
+                Cue::Voice(..) | Cue::Speech(..) | Cue::Line(_) => {}
             }
         }
     }

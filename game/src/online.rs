@@ -1,6 +1,6 @@
 //! Who fights whom, here or in a room over the net. In a room every computer sends its pad, waits for the others' and
 //! plays the same tick, so the menus and matches need no network code of their own.
-use crate::{Catalog, OPTIONS_LEN, Page, Session, VERSUS, cycle};
+use crate::{Catalog, OPTIONS_LEN, Page, Session, TAG, TEAM, VERSUS, cycle};
 use kumite_sdk::{self as sdk, Input, Key, Room, button::*};
 
 const SAVE: &str = "online";
@@ -16,6 +16,10 @@ pub struct Online {
     /// Index into `BATTLES` and `PLACES`.
     pub battle: usize,
     pub place: usize,
+    /// How many on each side of a team battle.
+    pub size: usize,
+    /// The mode the page is for.
+    pub mode: usize,
     people: usize,
     pub code: [u8; 5],
     pub digit: usize,
@@ -41,6 +45,8 @@ impl Online {
             row: 0,
             battle: 0,
             place: 0,
+            size: 3,
+            mode: VERSUS,
             people: 2,
             code: [0; 5],
             digit: 0,
@@ -57,11 +63,21 @@ impl Online {
     }
     /// How many people meet in the room. The computer plays the rest.
     pub fn people(&self) -> usize {
-        if self.battle == 0 { 2 } else { self.people }
+        if self.battle == 0 || self.mode != VERSUS { 2 } else { self.people }
     }
     /// Whether a row is for something now.
     pub fn uses(&self, row: usize) -> bool {
-        self.place > 0 || !matches!(row, 2..=SERVER)
+        match row {
+            // (a tag battle has nothing to choose)
+            0 => self.mode != TAG,
+            2..=SERVER => self.place > 0,
+            _ => true,
+        }
+    }
+    /// The page of a mode opens.
+    pub fn enter(&mut self, mode: usize) {
+        (self.mode, self.row) = (mode, usize::from(mode == TAG));
+        self.note.clear();
     }
     pub fn text(&mut self, text: &str) {
         for c in text.chars().filter(|_| self.editing) {
@@ -105,7 +121,9 @@ impl Session {
     /// A key on the page. True: on to the fighters.
     pub fn party(&mut self, key: Key) -> bool {
         let setup = |o: &Online, options: &[usize]| {
-            let all = [o.battle, o.people()].into_iter().chain(options.iter().copied());
+            let all = [o.mode, if o.mode == TEAM { o.size } else { o.battle }, o.people()]
+                .into_iter()
+                .chain(options.iter().copied());
             all.map(|n| n.to_string()).collect::<Vec<_>>().join(" ")
         };
         let o = &mut self.online;
@@ -130,9 +148,12 @@ impl Session {
                     o.row = cycle(o.row, by, ROWS);
                 }
             }
+            (Key::Left | Key::Right, 0) if o.mode == TEAM => o.size = 1 + cycle(o.size - 1, by, 5),
             (Key::Left | Key::Right, 0) => o.battle = cycle(o.battle, by, BATTLES.len()),
             (Key::Left | Key::Right, 1) => o.place = cycle(o.place, by, PLACES.len()),
-            (Key::Left | Key::Right, 2) if o.battle > 0 => o.people = 2 + cycle(o.people - 2, by, 3),
+            (Key::Left | Key::Right, 2) if o.battle > 0 && o.mode == VERSUS => {
+                o.people = 2 + cycle(o.people - 2, by, 3)
+            }
             (Key::Left | Key::Right, CODE) => o.digit = cycle(o.digit, by, o.code.len()),
             (Key::Button(n @ (0 | 1)), CODE) => {
                 let digit = &mut o.code[o.digit];
@@ -155,18 +176,28 @@ impl Session {
     /// The host's match, from the same state on every computer.
     fn meet(&mut self, setup: &str) -> bool {
         let all: Vec<usize> = setup.split(' ').filter_map(|n| n.parse().ok()).collect();
-        let Some((&[battle, people], options)) = all.split_first_chunk() else { return false };
+        let Some((&[mode, battle, people], options)) = all.split_first_chunk() else { return false };
         let Ok(options) = <[usize; OPTIONS_LEN]>::try_from(options) else { return false };
         let fits = options.iter().zip(crate::CHOICES).all(|(&n, c)| n < c.2.len());
-        if battle >= BATTLES.len() || !(2..=4).contains(&people) || !fits {
+        let known = match mode {
+            TEAM => (1..=5).contains(&battle) && people == 2,
+            TAG => people == 2,
+            _ => mode == VERSUS && battle < BATTLES.len(),
+        };
+        if !known || !(2..=4).contains(&people) || !fits {
             return false;
         }
-        self.online.battle = battle;
+        self.online.mode = mode;
+        if mode == TEAM {
+            self.online.size = battle;
+        } else if mode == VERSUS {
+            self.online.battle = battle;
+        }
         self.options = options;
         self.com = std::array::from_fn(|i| i >= people);
         self.picks = Self::default().picks;
         (self.stage, self.part, self.arena, self.bout, self.clock) = (0, 0, 0, 0, 0);
-        self.cursor = VERSUS;
+        self.cursor = mode;
         self.go(Page::Select(0));
         true
     }
@@ -205,7 +236,7 @@ impl Session {
         // everyone chooses their own fighter; the first player the arena, and the fighters nobody plays
         let turn = match self.page {
             Page::Battle => None,
-            Page::Select(side) if !self.com[side] => Some(side),
+            Page::Select(side) if !self.com[self.owner(side)] => Some(self.owner(side)),
             _ => Some(0),
         };
         const MENU: [(u16, Key); 9] = [

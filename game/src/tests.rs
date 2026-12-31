@@ -187,9 +187,10 @@ fn four(data: &Catalog) -> Result<()> {
 }
 
 /// The rest needs a real pak: every arena and costume, and matches of all.
-#[test]
-fn a_real_pak() -> Result<()> {
-    let Some(path) = std::env::var_os("OK_DOA3_PAK") else { return Ok(()) };
+/// The game on the pak `OK_DOA3_PAK` names, with calls as strict as the engine's; without one there is nothing to test.
+/// (each test opens its own: they run beside each other)
+fn open() -> Result<Option<Player>> {
+    let Some(path) = std::env::var_os("OK_DOA3_PAK") else { return Ok(None) };
     let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(path)?))?;
     let (mut meshes, mut materials) = (HashMap::new(), std::collections::HashSet::new());
     sdk::set_handler(move |call| match call {
@@ -215,16 +216,24 @@ fn a_real_pak() -> Result<()> {
             (meshes.get(&id) == Some(&Some(vertices.len()))).then(Vec::new)
         }
         Call::SoundFile(sdk::SoundFile { path, .. }) => {
-            assert!(pak.size(path).is_some());
+            // (none: only stops its voice)
+            assert!(path.is_empty() || pak.size(path).is_some());
             Some(vec![])
         }
         Call::Exit(e) | Call::Log(e) => panic!("{e}"),
         _ => Some(vec![]),
     });
-    let mut app = Player::open()?;
+    Player::open().map(Some)
+}
+fn quick() -> bool {
+    std::env::var_os("OK_DOA3_QUICK").is_some()
+}
+
+#[test]
+fn everything_is_drawn() -> Result<()> {
+    let Some(mut app) = open()? else { return Ok(()) };
     crate::view::left_out(&mut app)?;
-    let quick = std::env::var_os("OK_DOA3_QUICK").is_some();
-    if !quick {
+    if !quick() {
         app.session.go(Page::Battle);
         for i in 0..app.data.arenas.len() {
             app.session.arena = i;
@@ -240,22 +249,74 @@ fn a_real_pak() -> Result<()> {
             eprintln!("{}: {meshes} meshes, {each:.2} ms", app.data.arenas[i].name);
         }
     }
-    close_to_walls(&app.data)?;
+    for id in 0..if quick() { 0 } else { app.data.fighters.len() } {
+        for costume in 0..app.data.fighters[id].costumes.len() {
+            app.session.picks[0] = Pick { id, costume };
+            app.session.go(Page::Gallery);
+            app.view.draw(&app.data, &app.session, 1.7)?;
+        }
+    }
+    Ok(())
+}
+/// Every fighter's words when they win, every arena's own sounds, and the movies: the start of each, and all of one.
+#[test]
+fn what_is_heard_and_shown() -> Result<()> {
+    let Some(app) = open()? else { return Ok(()) };
+    let there = |path: &str| sdk::file_size(&format!("assets/{path}")).is_some_and(|n| n > 0);
+    for f in &app.data.fighters {
+        let poses = f.poses();
+        assert!(!poses.is_empty(), "{}", f.name);
+        let of = |m: u16| f.script(m).into_iter().flat_map(|s| s.1.iter()).map(|s| s[1]).filter(|n| *n >= 0x8000);
+        for id in poses.iter().flat_map(|&m| of(m)) {
+            assert!(there(&format!("doa3/sounds/line_{:03}.flac", id & 0x7fff)), "{}: {id:x}", f.name);
+        }
+    }
+    let loud: Vec<_> = app.data.arenas.iter().filter(|a| !a.sounds.is_empty()).map(|a| a.id.as_str()).collect();
+    assert!(app.data.arenas.iter().flat_map(|a| &a.sounds).all(|s| there(s.path())));
+    eprintln!("arenas that are heard: {loud:?}");
+    assert!(loud.contains(&"bea") && loud.len() > 6);
+    for (i, film) in app.data.movies.iter().enumerate() {
+        let mut m = crate::movie::Movie::open(film)?;
+        assert!(app.data.star(film).is_some() || matches!(film.id.as_str(), "opening" | "staff"));
+        let start = std::time::Instant::now();
+        // (each picture is shown at a speed one can keep up with; at the end the last one stays)
+        let (mut new, frames) = (0, if i == 0 { film.seconds as usize * 60 } else { 120 });
+        for t in 0..frames {
+            new += usize::from(m.play(t as f32 / 60.)?);
+        }
+        let each = start.elapsed().as_secs_f32() * 1000. / new.max(1) as f32;
+        eprintln!("{}: {:.0} s, {new} pictures of {frames} frames, {each:.1} ms each", film.id, film.seconds);
+        assert!((frames / 2 - 3..=frames / 2 + 3).contains(&new));
+        // (one who is far behind catches up)
+        for _ in 0..200 {
+            m.play(film.seconds.min(20.))?;
+        }
+    }
+    Ok(())
+}
+#[test]
+fn walls_and_heads() -> Result<()> {
+    let Some(app) = open()? else { return Ok(()) };
     heads(&app.data);
-    four(&app.data)?;
+    close_to_walls(&app.data)
+}
+#[test]
+fn fights_of_four() -> Result<()> {
+    open()?.map_or(Ok(()), |app| four(&app.data))
+}
+#[test]
+fn tag_and_team_battles() -> Result<()> {
+    open()?.map_or(Ok(()), |app| benches(&app.data))
+}
+#[test]
+fn everybody_fights() -> Result<()> {
+    let Some(app) = open()? else { return Ok(()) };
     let count = app.data.fighters.len();
     let mut seen: HashMap<Doing, usize> = HashMap::new();
     let (mut hits, mut drops, mut slams, mut silent) = (0, 0, 0, 0);
     let mut moves = std::collections::HashSet::new();
     let (mut words, mut ticks) = (HashMap::new(), 0u32);
     for id in 0..count {
-        if !quick {
-            for costume in 0..app.data.fighters[id].costumes.len() {
-                app.session.picks[0] = Pick { id, costume };
-                app.session.go(Page::Gallery);
-                app.view.draw(&app.data, &app.session, 1.7)?;
-            }
-        }
         let all = &app.data.fighters;
         let mut f = Fight::new(Mode::Demo, &[id, (id + 1) % count], Rules::default());
         let mut arena = &app.data.arenas[id % app.data.arenas.len()];
@@ -314,6 +375,11 @@ fn a_real_pak() -> Result<()> {
     for doing in [Doing::Attack, Doing::Throw, Doing::Thrown, Doing::Blocked, Doing::Fall, Doing::Rise, Doing::Win] {
         assert!(seen.contains_key(&doing), "no {doing:?}");
     }
+    Ok(())
+}
+#[test]
+fn a_real_pak() -> Result<()> {
+    let Some(mut app) = open()? else { return Ok(()) };
     // each hold catches its kinds of attack: high, middle, low (Genra, the last, has none on the disc)
     let all = &app.data.fighters;
     for id in 0..all.len() - 1 {
@@ -410,13 +476,38 @@ fn a_real_pak() -> Result<()> {
                 assert_eq!(app.session.page, Page::Options);
                 press(&mut app, &[Key::Down, Key::Right, Key::Back])?;
             }
-            None => assert_eq!(app.session.page, Page::Menu, "a locked mode opens"),
+            None if app.data.movies.is_empty() => assert_eq!(app.session.page, Page::Menu, "a locked mode opens"),
+            None => {
+                // to the last movie by the row above it, in, and out of it by any key
+                assert_eq!((app.session.page, app.data.movies.len()), (Page::Theater, 18));
+                press(&mut app, &[Key::Left, Key::Up, Key::Down, Key::Start])?;
+                assert_eq!(app.session.page, Page::Movie(17, After::Theater));
+                press(&mut app, &[Key::Start])?;
+                assert_eq!(app.session.page, Page::Theater);
+                press(&mut app, &[Key::Back])?;
+            }
             Some(mode) => {
-                if *mode == Mode::Versus {
+                if matches!(mode, Mode::Versus | Mode::Tag | Mode::Team) {
                     assert_eq!(app.session.page, Page::Party);
                     press(&mut app, &[Key::Start])?;
                 }
-                assert_eq!(app.session.page, Page::Select(0));
+                // (a START for each fighter of a side's bench)
+                for i in 2..if mode.bench() { app.session.count() } else { 2 } {
+                    press(&mut app, &[Key::Start])?;
+                    assert_eq!(app.session.page, Page::Select(i - 1));
+                }
+                if mode.bench() {
+                    let last = app.session.count() - 1;
+                    press(&mut app, &[Key::Start, Key::Right, Key::Start, Key::Start])?;
+                    let f = app.session.game.as_ref().context("no fight")?;
+                    assert_eq!((last, f.mode, f.players.len()), (f.bench.iter().flatten().count() + 1, *mode, 2));
+                    press(&mut app, &[Key::Start, Key::Up, Key::Start])?;
+                    assert_eq!(app.session.page, Page::Menu, "{i}");
+                    press(&mut app, &[Key::Right, Key::Back])?;
+                    continue;
+                }
+                let first = Page::Select(0);
+                assert_eq!(app.session.page, first);
                 press(&mut app, &[Key::Start])?;
                 if !mode.ladder() {
                     press(&mut app, &[Key::Right, Key::Start, Key::Right, Key::Down, Key::Start])?;
@@ -440,6 +531,13 @@ fn a_real_pak() -> Result<()> {
                     press(&mut app, &[Key::Start])?;
                     assert_eq!(app.session.bout, LADDER);
                 }
+                if let Page::Movie(_, after) = app.session.page {
+                    // the ending, and who is still pressing does not miss it
+                    assert_eq!((*mode, after), (Mode::Story, After::Clear));
+                    press(&mut app, &[Key::Start])?;
+                    app.session.time = 60;
+                    press(&mut app, &[Key::Start])?;
+                }
                 if mode.ladder() {
                     assert_eq!(app.session.page, Page::Clear);
                     press(&mut app, &[Key::Start])?;
@@ -460,6 +558,67 @@ fn a_real_pak() -> Result<()> {
     assert_eq!(app.session.options[1], 2);
     let all: usize = (0..STAGES.len()).map(|i| app.data.parts(i).len()).sum();
     assert_eq!(all, app.data.arenas.len(), "an arena is in two stages or in none");
+    Ok(())
+}
+
+/// Tag and team battles between computers, on two machines at once: each match ends, and with the right one ahead.
+fn benches(data: &Catalog) -> Result<()> {
+    let all = &data.fighters;
+    let (mut swaps, mut drops) = (0, 0);
+    for seed in 0..10 {
+        let mode = if seed % 2 == 0 { Mode::Tag } else { Mode::Team };
+        let size = if mode == Mode::Tag { 2 } else { 1 + seed / 2 };
+        let ids: Vec<_> = (0..2 * size).map(|i| (seed * 5 + i * 7) % all.len()).collect();
+        let rules = Rules { rounds: if mode == Mode::Tag { 1 } else { size as u8 }, ..Rules::default() };
+        let mut both = [0, 1].map(|_| Fight::new(mode, &ids, rules));
+        let mut arena = &data.arenas[[5, 1, 12, 2, 21][seed % 5]];
+        for f in &mut both {
+            f.stand(arena.ground()?);
+            f.com = [seed > 3, true, true, true];
+        }
+        let mut here = [0, 1];
+        for tick in 0.. {
+            assert!(tick < 60_000, "{seed} never ends");
+            // (a person who hits a little, and asks for the partner now and then)
+            let pad = if tick % 400 < 3 { 7 } else { [button::RIGHT, 1, 0, 2][tick / 9 % 4] };
+            let input = Input { pads: [pad, 0, 0, 0], ..Default::default() };
+            let [a, b] = both.each_mut().map(|f| f.tick(all, &input));
+            assert_eq!((&a, both[0].hash()), (&b, both[1].hash()), "{seed} at {tick}");
+            let f = &both[0];
+            // everybody is there once, and on the side that chose them
+            let waits = f.bench.iter().enumerate().flat_map(|(i, b)| b.iter().map(move |w| (i, w.pick)));
+            let mut picks: Vec<_> = f.players.iter().enumerate().map(|(i, p)| (i, p.pick)).chain(waits).collect();
+            assert!(picks.iter().all(|p| p.0 == p.1 % 2), "{picks:?}");
+            picks.sort_unstable();
+            picks.dedup();
+            assert!(mode == Mode::Team || picks.len() == 4, "{picks:?}");
+            for p in f.players.iter().chain(f.leaving.iter().map(|l| &l.0)) {
+                assert!(p.pos.is_finite() && p.fighter == ids[p.pick] && p.seen(all)[1].0.is_finite());
+                assert!(p.hp <= p.rest.max(p.hp) && p.hp <= rules.life);
+            }
+            let now = [f.players[0].pick, f.players[1].pick];
+            swaps += usize::from(now != here);
+            here = now;
+            if a == Event::Drop {
+                let falls = arena.falls.as_ref().context("nothing below")?;
+                arena = data.arenas.iter().find(|a| a.id == falls.to[0]).context("no arena")?;
+                for f in &mut both {
+                    f.land(all, arena.ground()?, falls.damage);
+                }
+                drops += 1;
+            }
+            if both[0].finished() && matches!(both[0].phase, Phase::Result(100..)) {
+                break;
+            }
+        }
+        let f = &both[0];
+        if let Some(won) = f.champion() {
+            let lost = f.bench[1 - won].iter().map(|w| w.hp).sum::<u16>() + f.players[1 - won].hp;
+            assert!(lost == 0 || f.over(), "{seed}: {lost} left on the side that lost");
+        }
+    }
+    assert!(swaps > 10, "{swaps} changes");
+    eprintln!("tag and team: {swaps} changes, {drops} drops");
     Ok(())
 }
 
