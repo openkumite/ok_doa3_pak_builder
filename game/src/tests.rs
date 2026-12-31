@@ -432,6 +432,9 @@ fn a_real_pak() -> Result<()> {
                 if mode.ladder() {
                     assert_eq!(app.session.page, Page::Clear);
                     press(&mut app, &[Key::Start])?;
+                    assert_eq!(app.session.page, Page::Clear, "gone before it was read");
+                    app.session.time = 60;
+                    press(&mut app, &[Key::Start])?;
                 } else {
                     let f = app.session.game.as_ref().context("no fight")?;
                     assert_eq!(f.mode, want);

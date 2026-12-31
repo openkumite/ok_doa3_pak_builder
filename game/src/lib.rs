@@ -5,6 +5,7 @@ pub mod cloth;
 mod commands;
 pub mod data;
 pub mod fight;
+mod four;
 mod glb;
 pub mod ground;
 mod online;
@@ -13,7 +14,7 @@ pub mod view;
 
 use anyhow::{Context, Result, ensure};
 use fight::{Cue, Event, Fight, Mode, Rules};
-use kumite_sdk::{self as sdk, Game, Input, Key, MusicFile, button};
+use kumite_sdk::{self as sdk, Game, Input, Key, MusicFile, TouchButton, TouchPlace, button};
 use serde::Deserialize;
 
 /// The disc's modes in its order, and what it says of them. (Tag, team and theater are locked: not made yet)
@@ -224,6 +225,8 @@ struct Session {
     time: u32,
     /// The same, but nothing sets it back.
     age: u32,
+    /// The fighters and the arena from before the demo.
+    chosen: Option<([Pick; 4], usize)>,
     clip: u16,
     paused: bool,
     yaw: f32,
@@ -237,6 +240,26 @@ const CHOICES: [(&str, &str, &[&str]); OPTIONS_LEN] = [
     ("LIFE GAUGE", "Sets the amount of health", &["SMALLEST", "SMALL", "NORMAL", "LARGE", "LARGEST"]),
     ("ROUND TIME", "Sets the amount of time for a single round", &["30", "40", "60", "99", "NO LIMIT"]),
 ];
+/// Where the options are kept.
+const SAVE: &str = "options";
+fn options() -> Option<[usize; OPTIONS_LEN]> {
+    let saved: Vec<usize> = sdk::saved(SAVE)?.into_iter().map(usize::from).collect();
+    saved.try_into().ok().filter(|o: &[usize; OPTIONS_LEN]| o.iter().zip(CHOICES).all(|(&n, c)| n < c.2.len()))
+}
+/// The four buttons on a touch screen, and those pressed together, which one thumb cannot.
+fn touch_buttons() -> Vec<TouchButton> {
+    // (they hold a pad's buttons, in the engine's order of these: free, throw, punch, kick)
+    let list = [
+        (TouchPlace::Left, "P", 4),
+        (TouchPlace::Top, "K", 8),
+        (TouchPlace::Bottom, "F", 1),
+        (TouchPlace::Right, "T", 2),
+        (TouchPlace::TopLeft, "P+K", 4 | 8),
+        (TouchPlace::BottomRight, "F+K", 1 | 8),
+        (TouchPlace::BottomLeft, "F+P+K", 1 | 4 | 8),
+    ];
+    list.map(|(place, label, buttons)| TouchButton { place, label: label.into(), buttons }).into()
+}
 fn cycle(n: usize, delta: isize, len: usize) -> usize {
     (n as isize + delta).rem_euclid(len as isize) as usize
 }
@@ -247,7 +270,7 @@ impl Default for Session {
             cursor: 0,
             row: 0,
             way: 0,
-            options: [1, 1, 2, 2],
+            options: options().unwrap_or([1, 1, 2, 2]),
             picks: [0, 9, 1, 10].map(|id| Pick { id, costume: 0 }),
             com: [false, true, true, true],
             online: online::Online::load(),
@@ -260,6 +283,7 @@ impl Default for Session {
             game: None,
             time: 0,
             age: 0,
+            chosen: None,
             clip: 0,
             paused: false,
             yaw: 0.34,
@@ -400,6 +424,8 @@ impl Session {
         if party {
             fight.com = self.com;
         }
+        // (over the net all computers need the same: how long this page has been open, not since when they are on)
+        fight.seed ^= if self.online.open { self.time } else { sdk::random() as u32 };
         // (two people here share the keyboard)
         let people = fight.com[..count].iter().filter(|c| !**c).count();
         let share = people > 1 && mode != Mode::Practice && !self.online.open;
@@ -430,6 +456,10 @@ impl Session {
             }
             match event {
                 Event::Leave => {
+                    // (what the demo showed is nobody's choice)
+                    if let Some(own) = self.chosen.take() {
+                        (self.picks, self.arena) = own;
+                    }
                     let page = match f.mode {
                         Mode::Demo => Page::Title,
                         _ if self.online.open => Page::Party,
@@ -491,11 +521,12 @@ impl Session {
     }
     /// Two at random, by themselves.
     fn demo(&mut self, data: &Catalog) {
-        let n = self.time as usize / 7 + self.bout;
+        let n = sdk::random() as usize % 0x10000;
         let id = n % data.fighters.len();
         let two = [id, (id + 5) % data.fighters.len()].map(|id| Pick { id, costume: 0 });
+        self.chosen = Some((self.picks, self.arena));
         self.picks[..2].copy_from_slice(&two);
-        self.arena = n * 3 % data.arenas.len();
+        self.arena = n / data.fighters.len() % data.arenas.len();
         self.start(data, Mode::Demo);
     }
     fn press(&mut self, data: &Catalog, key: Key) {
@@ -536,6 +567,7 @@ impl Session {
                 _ if self.row < CHOICES.len() => {
                     let o = &mut self.options[self.row];
                     *o = cycle(*o, delta, CHOICES[self.row].2.len());
+                    sdk::save(SAVE, &self.options.map(|n| n as u8));
                 }
                 _ if confirm => {
                     self.clip = 0;
@@ -631,6 +663,8 @@ impl Session {
                 Key::Button(3) => self.arena = cycle(self.arena, 1, data.arenas.len()),
                 _ => {}
             },
+            // (not by a blow that came too late)
+            Page::Clear if self.time < 45 => {}
             Page::Clear => self.go(Page::Menu),
             Page::Battle => {}
         }
@@ -646,6 +680,7 @@ impl Player {
     fn open() -> Result<Self> {
         let mut data = Catalog::load()?;
         view::pictures(&mut data)?;
+        sdk::touch_pad(touch_buttons());
         let mut session = Session::default();
         session.go(Page::Title);
         session.music(&data);

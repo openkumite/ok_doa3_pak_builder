@@ -915,7 +915,8 @@ pub struct Fight {
     /// Where the one who falls went over, and the way back from there.
     edge: (Vec2, Vec2),
     quiet: u16,
-    seed: u32,
+    /// Of the computer's chances.
+    pub seed: u32,
     cpu: [u16; 4],
     think: [u8; 4],
 }

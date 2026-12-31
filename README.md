@@ -38,6 +38,9 @@ the announcer's words, the pause.
 | Jump | hold up |
 | Run | forward twice |
 
+On a touch screen the buttons have the game's own names, with P+K, F+K and F+P+K as buttons of their own; the help texts
+name whatever one plays with.
+
 Strings, command throws and special moves are the disc's own commands.
 
 Among four, each faces the nearest opponent who still stands. A round ends when one side is left.
@@ -58,7 +61,7 @@ server. The host's options count; the computer plays who is missing of four. Esc
   song; the data that hair and clothes swing with; the menus' pictures, letters, texts and most of their places, the
   profiles; how each cloth, metal and skin shines, and the pictures that slide over silk and metal; each arena's floor,
   walls, edges, lights, fog, spray and sparks, and what lies below it.
-- **Our own**: the camera, the rules between blows, the flashes, dust and shakes (with the disc's pictures), the slow
+- **Our own**: the camera, trees and lanterns that fade when they hide a fighter, the rules between blows, the flashes, dust and shakes (with the disc's pictures), the slow
   last blow, the mirroring floors, the finer textures of the fighters, the light on skin and from behind, the darker
   corners, the computer's play, the options' steps, how the stage select is laid out, and the fights of four.
 - **Estimated**: how early a button may be pressed, jump speeds, how long one lies, and where one lands after a fall.

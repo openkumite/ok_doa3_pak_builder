@@ -1,5 +1,6 @@
 //! One arena and up to four fighters, resident only while used. Fighters are skinned here, four bones a vertex, on the
 //! bones the fight has.
+use crate::four::{Columns, Four};
 use crate::{
     Arena, Catalog, Page, Session,
     camera::FOV,
@@ -10,7 +11,7 @@ use crate::{
     read,
 };
 use anyhow::{Context, Result, anyhow, ensure};
-use glam::{Mat3, Mat4, Vec2, Vec3, Vec4};
+use glam::{Mat3, Mat4, Vec2, Vec3, Vec3Swizzles, Vec4};
 use kumite_assets::console::formats::gltf_model::{self as model, ModelData, Track};
 use kumite_sdk::{
     self as sdk,
@@ -22,6 +23,11 @@ use ok_doa3_converter::{
 };
 
 const PER_SLOT: u32 = 4096;
+/// How far after a mesh is the one of the same thing seen through, for what stands before a fighter.
+const FAINT: u32 = PER_SLOT / 2;
+/// How much of such a thing is seen then, and what it loses in a frame.
+const HARDLY: f32 = 0.22;
+const FADES: f32 = 0.07;
 /// The clip with what is there for some of the time only.
 const GOING: &str = "coming and going";
 /// The effects' sheet and the mesh of what is drawn with it over the picture.
@@ -157,10 +163,14 @@ pub struct Part {
     /// How far its picture moves in a second.
     scroll: Vec2,
     moves: bool,
+    /// It is sent each frame, but only for where it is seen from.
+    stays: bool,
     /// The opacity of its vertices when a node of it fades.
     alpha: Vec<f32>,
     /// Its picture is what is around, as the surface mirrors it.
     pub mirrors: bool,
+    /// Which of `Model::things` it is of.
+    pub thing: Option<usize>,
     /// It lies over another part, with that one's light: the colors without it.
     pub over: Vec<[f32; 3]>,
     /// How far it stands out: cloth has its two sides in the same place, each seen from its own alone on the disc.
@@ -169,34 +179,40 @@ pub struct Part {
 
 /// From where the parts are seen, and their light.
 pub struct Sight {
-    pub eye: Vec3,
-    right: Vec3,
-    up: Vec3,
-    /// None: an arena, which has its light in its colors.
-    light: Option<(Vec3, [Light; 3])>,
+    eye: Four,
+    /// The rows: to the right, up.
+    axes: Columns,
+    /// The light from everywhere, the rows of where the others come from, and their colors. None: an arena, which has
+    /// its light in its colors.
+    light: Option<(Four, Columns, [Four; 3])>,
     /// Nobody is seen farther than this to the left and right (`portraits`).
-    between: [f32; 2],
+    between: Option<[f32; 2]>,
 }
 impl Sight {
     pub fn new(eye: Vec3, target: Vec3, light: Option<(Vec3, [Light; 3])>) -> Self {
         let [right, up, _] = looks(eye, target);
-        Self { eye, right, up, light, between: [f32::MIN, f32::MAX] }
+        let light = light.map(|(ambient, lights)| {
+            let [a, b, c] = lights.map(|l| Vec3::from(l.toward).normalize_or_zero());
+            (ambient.into(), Columns::rows(a, b, c), lights.map(|l| Vec3::from(l.color).into()))
+        });
+        Self { eye: eye.into(), axes: Columns::rows(right, up, Vec3::ZERO), light, between: None }
     }
     fn of(s: &Scene, actor: bool) -> Self {
         Self::new(s.eye.into(), s.target.into(), actor.then(|| (s.ambient.into(), s.lights)))
     }
-    /// Where a surface has the picture of what is around: Direct3D's camera space reflection vector.
-    fn uv(&self, at: Vec3, normal: Vec3) -> [f32; 2] {
-        let to = (at - self.eye).normalize_or_zero();
-        let r = to - normal * 2. * to.dot(normal);
-        [0.5 + 0.5 * r.dot(self.right), 0.5 - 0.5 * r.dot(self.up)]
+    /// Where a surface has the picture of what is around: Direct3D's camera space reflection vector. `to`: from the eye
+    /// to there, a metre long.
+    fn uv(&self, to: Four, normal: Four) -> [f32; 2] {
+        let r = to.less(normal.times(2. * to.dot(normal)));
+        let [x, y, _] = self.axes.turn(r.three()).three();
+        [0.5 + 0.5 * x, 0.5 - 0.5 * y]
     }
-    pub fn lit(&self, normal: Vec3) -> Vec3 {
-        let Some((ambient, lights)) = self.light else { return Vec3::ONE };
-        let sum = lights.iter().fold(ambient, |sum, l| {
-            sum + Vec3::from(l.color) * normal.dot(Vec3::from(l.toward).normalize_or_zero()).max(0.)
-        });
-        sum.min(Vec3::splat(1.15))
+    /// `color` in the light.
+    pub fn lit(&self, color: [f32; 3], normal: Four) -> [f32; 3] {
+        let Some((ambient, from, [a, b, c])) = &self.light else { return color };
+        let [x, y, z] = from.turn(normal.three()).within(0., f32::MAX).three();
+        let sum = ambient.plus(a.times(x)).plus(b.times(y)).plus(c.times(z)).within(f32::MIN, 1.15).three();
+        [0, 1, 2].map(|k| color[k] * sum[k])
     }
 }
 
@@ -211,13 +227,14 @@ impl Part {
         sight: &Sight,
     ) -> Result<()> {
         let mut groups = self.groups.iter();
-        let (mut end, mut matrix, mut seen) = (0, Mat4::IDENTITY, 1.);
-        let bones = self.skin.map(|k| &palettes[k]);
+        let (mut end, mut columns, mut seen) = (0, Columns::from(&Mat4::IDENTITY), 1.);
+        let bones: Option<Vec<Columns>> = self.skin.map(|k| palettes[k].iter().map(Columns::from).collect());
+        let (mut blend, mut alone) = (Default::default(), false);
         let shift = (self.scroll * seconds).fract();
         for (n, (out, &i)) in self.vertices.iter_mut().zip(&self.source).enumerate() {
             if n == end {
                 let &(to, node, local) = groups.next().context("vertex of no node")?;
-                (end, matrix) = (to, globals[node] * local);
+                (end, columns) = (to, Columns::from(&(globals[node] * local)));
                 seen = faint.get(node).copied().unwrap_or(1.);
             }
             if let Some(a) = self.alpha.get(n) {
@@ -229,38 +246,86 @@ impl Part {
             }
             if !self.moves {
                 if self.mirrors {
-                    out.uv = sight.uv(out.pos.into(), Vec3::from_slice(&out.normal));
+                    let to = Four::from(Vec3::from(out.pos)).less(sight.eye).unit();
+                    out.uv = sight.uv(to, Vec3::from_slice(&out.normal).into());
                 }
                 continue;
             }
-            let (mut at, mut normal) = (Vec3::ZERO, Vec3::ZERO);
-            if let Some(bones) = bones {
-                for (j, w) in v.joints.into_iter().zip(v.weights).filter(|x| x.1 > 0.) {
-                    let bone = bones.get(j as usize).context("joint outside the skeleton")?;
-                    at += bone.transform_point3(v.pos.into()) * w;
-                    normal += bone.transform_vector3(v.normal.into()) * w;
+            let (mut at, normal) = if self.stays {
+                // (where the loader put it)
+                (Vec3::from(v.pos).into(), Four::from(Vec3::from(v.normal)).unit())
+            } else if let Some(bones) = &bones {
+                // (most have the bones of the one before)
+                if n == 0 || blend != (v.joints, v.weights) {
+                    blend = (v.joints, v.weights);
+                    let mut all: Option<Columns> = None;
+                    let mut whole = false;
+                    for (j, w) in v.joints.into_iter().zip(v.weights).filter(|x| x.1 > 0.) {
+                        let bone = bones.get(j as usize).context("joint outside the skeleton")?;
+                        // (a bone alone only turns: the normal stays as long as it is)
+                        whole = w == 1.;
+                        all = Some(
+                            all.map_or_else(|| if whole { *bone } else { bone.times(w) }, |all| all.with(bone, w)),
+                        );
+                    }
+                    (columns, alone) = (all.context("vertex of no bone")?, whole);
                 }
+                let normal = columns.turn(v.normal);
+                (columns.carry(v.pos), if alone { normal } else { normal.unit() })
             } else {
-                at = matrix.transform_point3(v.pos.into());
-                normal = matrix.transform_vector3(v.normal.into());
+                (columns.carry(v.pos), columns.turn(v.normal).unit())
+            };
+            if self.out != 0. {
+                at = at.plus(normal.times(self.out));
             }
-            let normal = normal.normalize_or_zero();
-            at += normal * self.out;
-            at.x = at.x.clamp(sight.between[0], sight.between[1]);
+            if let Some([low, high]) = sight.between {
+                let [x, y, z] = at.three();
+                at = Vec3::new(x.clamp(low, high), y, z).into();
+            }
             if self.mirrors {
-                out.uv = sight.uv(at, normal);
+                let to = at.less(sight.eye).unit();
+                out.uv = sight.uv(to, normal);
+                if let Some(&color) = self.over.get(n) {
+                    let [r, g, b] = sight.lit(color, normal);
+                    out.color = [r, g, b, out.color[3]];
+                    // (in front of the part it lies on)
+                    at = at.less(to.times(0.004));
+                }
             }
-            if let Some(&color) = self.over.get(n) {
-                let [r, g, b] = (Vec3::from(color) * sight.lit(normal)).into();
-                out.color = [r, g, b, out.color[3]];
-                // (in front of the part it lies on)
-                at += (sight.eye - at).normalize_or_zero() * 0.004;
-            }
-            out.pos = at.into();
-            out.normal = normal.extend(out.normal[3]).into();
+            out.pos = at.three();
+            let [x, y, z] = normal.three();
+            out.normal = [x, y, z, out.normal[3]];
         }
         Ok(())
     }
+}
+
+/// Something slim that stands in an arena, a tree or a lantern: its middle, how thick it is and how much is seen.
+pub struct Thing {
+    at: Vec2,
+    radius: f32,
+    seen: f32,
+}
+/// How thick the triangles of `ix` are where fighters are, between the heights `band`: the middle and the radius.
+fn slim(vertices: &[Vec3], ix: &[u32], band: [f32; 2]) -> Option<(Vec2, f32)> {
+    let (mut low, mut high) = (Vec2::MAX, Vec2::MIN);
+    for t in ix.as_chunks::<3>().0 {
+        for k in 0..3 {
+            let [a, b] = [t[k], t[(k + 1) % 3]].map(|i| vertices[i as usize]);
+            // the part of this edge in there
+            let (from, to) = if a.y < b.y { (a, b) } else { (b, a) };
+            if to.y < band[0] || from.y > band[1] {
+                continue;
+            }
+            for y in band {
+                let part = if to.y > from.y { ((y - from.y) / (to.y - from.y)).clamp(0., 1.) } else { 0. };
+                let p = from.lerp(to, part);
+                (low, high) = (low.min(p.xz()), high.max(p.xz()));
+            }
+        }
+    }
+    let size = high - low;
+    (low.x <= high.x && size.max_element() < 2.4).then(|| ((low + high) * 0.5, size.max_element() * 0.5))
 }
 
 /// A picture: its size and texels.
@@ -278,6 +343,7 @@ pub struct Model {
     /// What nodes do besides moving, and how much of each is seen now.
     extras: Vec<(usize, Extra)>,
     pub faint: Vec<f32>,
+    pub things: Vec<Thing>,
     /// The nodes of the 17 bones, and of all nodes the parents before their children.
     bones: Vec<usize>,
     order: Vec<usize>,
@@ -289,6 +355,9 @@ impl Drop for Model {
         }
         for part in &self.parts {
             scene::mesh(part.id, 0, Surface::Scenery, false, &[], &[]);
+            if part.thing.is_some() {
+                scene::mesh(part.id + FAINT, 0, Surface::Scenery, false, &[], &[]);
+            }
         }
         for &id in &self.materials {
             scene::material(id, [0, 0], Filter::Smooth, &[]);
@@ -298,8 +367,8 @@ impl Drop for Model {
 
 impl Model {
     /// Reads a model and sends it to the engine.
-    fn load(file: &str, slot: usize, polish: Option<(f32, f32)>) -> Result<Self> {
-        let mut this = Self::read(file, &read(file)?, slot != 0, polish)?;
+    fn load(file: &str, slot: usize, polish: Option<(f32, f32)>, floor: Option<f32>) -> Result<Self> {
+        let mut this = Self::on(file, &read(file)?, slot != 0, polish, floor)?;
         let base = slot as u32 * PER_SLOT;
         for (i, (size, rgba)) in this.pictures.drain(..).enumerate() {
             let filter = if i == 0 { Filter::Sharp } else { Filter::Smooth };
@@ -311,6 +380,11 @@ impl Model {
             let changes = !q.source.is_empty();
             let sent = scene::mesh(q.id, q.texture, q.surface, changes, &q.vertices, &q.indices);
             ensure!(sent, "Rejected mesh in {file}");
+            if q.thing.is_some() {
+                let clear: Vec<_> = q.vertices.iter().map(|v| Vertex { material: [1.; 4], ..*v }).collect();
+                let sent = scene::mesh(q.id + FAINT, q.texture, Surface::Translucent, true, &clear, &q.indices);
+                ensure!(sent, "Rejected mesh in {file}");
+            }
             q.indices = vec![];
         }
         Ok(this)
@@ -318,11 +392,15 @@ impl Model {
 
     /// `actor`: a fighter; `polish`: how high the floor that mirrors is, and how much.
     pub fn read(file: &str, bytes: &[u8], actor: bool, polish: Option<(f32, f32)>) -> Result<Self> {
+        Self::on(file, bytes, actor, polish, None)
+    }
+    /// `floor`: how high fighters stand in this arena, for its `things`.
+    fn on(file: &str, bytes: &[u8], actor: bool, polish: Option<(f32, f32)>, floor: Option<f32>) -> Result<Self> {
         let info = Info::read(bytes)?;
         let data = ModelData::from_glb(bytes).map_err(|e| anyhow!("{file}: {e}"))?;
-        let limit = PER_SLOT as usize - 1;
+        let limit = (PER_SLOT - FAINT) as usize;
         ensure!(
-            !data.prims.is_empty() && data.images.len() < limit,
+            !data.prims.is_empty() && data.images.len() + 1 < PER_SLOT as usize,
             "Invalid model {file}: {} pictures",
             data.images.len()
         );
@@ -337,6 +415,7 @@ impl Model {
             garments: Garments::default(),
             extras: vec![],
             faint: vec![],
+            things: vec![],
             bones: vec![],
             order: vec![],
         };
@@ -442,6 +521,27 @@ impl Model {
                 this.extras.push((i, e));
             }
         }
+        // what may hide a fighter: high enough, slim and in the arena itself
+        let mut thing: Vec<Option<usize>> = vec![None; m.nodes.len()];
+        let places: Vec<Vec3> =
+            if floor.is_some() { m.vertices.iter().map(|v| v.pos.into()).collect() } else { vec![] };
+        for (i, to) in thing.iter_mut().enumerate().filter(|_| floor.is_some()) {
+            let mut ix = vec![];
+            for p in m.prims.iter().filter(|p| p.node as usize == i) {
+                ix.extend_from_slice(
+                    m.indices
+                        .get(p.first_index as usize..)
+                        .and_then(|x| x.get(..p.count as usize))
+                        .context("bad triangle list")?,
+                );
+            }
+            let Some(floor) = floor.filter(|_| ix.len() >= 3 && !animated[i] && !left[i]) else { continue };
+            let top = ix.iter().map(|&i| places[i as usize].y).fold(f32::MIN, f32::max);
+            if let Some((at, radius)) = slim(&places, &ix, [floor + 0.4, floor + 2.]).filter(|_| top > floor + 1.) {
+                *to = Some(this.things.len());
+                this.things.push(Thing { at, radius, seen: 1. });
+            }
+        }
         let fades = |node: usize| this.extras.iter().any(|(i, e)| *i == node && !e.alpha.is_empty());
         let (mut before, mut k, mut sheens) = (usize::MAX, 0, vec![]);
         for p in &m.prims {
@@ -454,6 +554,7 @@ impl Model {
             let (material, skin) = info.part(node, k)?;
             let look = info.materials.get(material).context("missing material")?;
             let faded = fades(node);
+            let thing = thing[node].filter(|_| look["alphaMode"] != "BLEND");
             let clear = faded || look["alphaMode"] == "BLEND";
             let surface = match (actor, clear) {
                 (true, _) => Surface::Actor,
@@ -517,6 +618,7 @@ impl Model {
                 (q.texture, q.surface, q.moves, q.scroll, q.mirrors, q.out)
                     == (texture, surface, moves, scroll, mirrors, out)
                     && q.over.is_empty()
+                    && q.thing == thing
                     && q.alpha.is_empty() != faded
                     && q.vertices.len() + vertices.len() < 60_000
             };
@@ -550,8 +652,10 @@ impl Model {
                     scroll: Vec2::ZERO,
                     // (so that it comes in front of what it lies on)
                     moves: true,
+                    stays: !moves,
                     alpha: vec![],
                     mirrors: true,
+                    thing: None,
                     out,
                 });
             }
@@ -580,8 +684,10 @@ impl Model {
                 groups,
                 scroll,
                 moves,
+                stays: false,
                 alpha,
                 mirrors,
+                thing,
                 over: vec![],
                 out,
             });
@@ -611,6 +717,15 @@ impl Model {
         for p in &mut self.parts {
             p.pose(&self.data, globals, &palettes, &self.faint, s.tick as f32 / 60., sight)?;
             ensure!(p.source.is_empty() || scene::mesh_move(p.id, &p.vertices), "Cannot move a mesh of {}", self.file);
+            let seen = p.thing.map_or(1., |i| self.things[i].seen);
+            if seen < 1. {
+                let faint =
+                    |v: &Vertex| Vertex { material: [1.; 4], color: [v.color[0], v.color[1], v.color[2], seen], ..*v };
+                let vertices: Vec<_> = p.vertices.iter().map(faint).collect();
+                ensure!(scene::mesh_move(p.id + FAINT, &vertices), "Cannot move a mesh of {}", self.file);
+                clear.push(p.id + FAINT);
+                continue;
+            }
             if p.surface == Surface::Translucent { &mut clear } else { &mut s.meshes }.push(p.id);
         }
         Ok(clear)
@@ -641,14 +756,26 @@ impl Model {
     fn act_between(&mut self, s: &mut Scene, bones: &Bones, floor: f32, between: [f32; 2]) -> Result<()> {
         let bones = bones.map(|(turn, at)| Mat4::from_rotation_translation(turn, at));
         let globals = self.stand(&bones, s.tick, floor);
-        let sight = Sight { between, ..Sight::of(s, true) };
+        let sight = Sight { between: (between != [f32::MIN, f32::MAX]).then_some(between), ..Sight::of(s, true) };
         // (its sheen before what the arena has of glass and mist)
         let sheen = self.move_parts(&globals, s, &sight)?;
         s.meshes.extend(sheen);
         Ok(())
     }
 
-    fn arena(&mut self, s: &mut Scene) -> Result<Vec<u32>> {
+    /// `who` is not to be hidden by something slim.
+    fn arena(&mut self, s: &mut Scene, who: &[Vec3]) -> Result<Vec<u32>> {
+        let eye = Vec3::from(s.eye);
+        for t in &mut self.things {
+            let hides = who.iter().any(|p| {
+                let way = p.xz() - eye.xz();
+                let part = (t.at - eye.xz()).dot(way) / way.length_squared().max(0.01);
+                // (one's own width beside it; what stands right behind them hides nobody)
+                let beside = t.at.distance(eye.xz() + way * part.clamp(0., 1.));
+                part > -0.1 && part * way.length() < way.length() - 0.2 && beside < t.radius + 0.35
+            });
+            t.seen = (t.seen + if hides { -FADES } else { FADES }).clamp(HARDLY, 1.);
+        }
         let globals = self.around(s.tick, s.eye.into(), s.target.into());
         self.move_parts(&globals, s, &Sight::of(s, false))
     }
@@ -846,10 +973,19 @@ pub(crate) struct View {
 }
 impl View {
     fn model(&mut self, slot: usize, file: &str, polish: Option<(f32, f32)>) -> Result<&mut Model> {
+        self.model_on(slot, file, polish, None)
+    }
+    fn model_on(
+        &mut self,
+        slot: usize,
+        file: &str,
+        polish: Option<(f32, f32)>,
+        floor: Option<f32>,
+    ) -> Result<&mut Model> {
         let entry = &mut self.slots[slot];
         if entry.as_ref().is_none_or(|m| m.file != file) {
             *entry = None;
-            *entry = Some(Model::load(file, slot, polish)?);
+            *entry = Some(Model::load(file, slot, polish, floor)?);
         }
         entry.as_mut().context("Missing model")
     }
@@ -956,7 +1092,12 @@ impl View {
         if !matches!(g.page, Page::Select(_)) {
             // the arena before the fighters, what is seen through after them
             let fighters = std::mem::take(&mut s.meshes);
-            let mut clear = self.model(0, &arena.file, polish)?.arena(&mut s)?;
+            let who: Vec<Vec3> = match &g.game {
+                Some(f) => f.players.iter().filter(|p| !p.gone).map(|p| Vec3::new(p.pos.x, p.floor, p.pos.y)).collect(),
+                None if g.page == Page::Gallery => vec![stand],
+                None => vec![],
+            };
+            let mut clear = self.model_on(0, &arena.file, polish, Some(arena.floor.high))?.arena(&mut s, &who)?;
             s.meshes.extend(fighters);
             puffs(&mut s, g.game.as_ref().map_or(&[], |f| &f.puffs), &mut clear);
             s.meshes.extend(clear);
