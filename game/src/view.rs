@@ -634,9 +634,12 @@ impl Model {
             if let Some(t) = extras["sheen"].as_u64() {
                 let groups = vec![(vertices.len(), node, local)];
                 let mut vertices = vertices.clone();
+                // (on ice and glass only as much as there is of them)
+                let part = extras["part"].as_f64().unwrap_or(1.) as f32;
+                let blends = look["alphaMode"] == "BLEND";
                 let near = |v: &mut Vertex| {
                     v.material = [1.; 4];
-                    v.color[3] = 1.;
+                    v.color[3] = if blends { v.color[3] * part } else { 1. };
                 };
                 vertices.iter_mut().for_each(near);
                 sheens.push(Part {
