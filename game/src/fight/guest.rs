@@ -952,6 +952,29 @@ mod tests {
                 bad.push(format!("{who}: after a throw {} {}", g[0].motion(), g[1].motion()));
             }
         }
+        // each part of a throw that only the throw buttons lead on to does follow, however long the victim's motion is
+        let data = g[0].data.clone();
+        let f = &data.all[ME];
+        for code in &f.sets[5] {
+            let &[6, 3, 0, 0xff, 0x14, a, b, 0x22, c, d] = code.as_slice() else { continue };
+            let [from, to] = [[a, b], [c, d]].map(u16::from_be_bytes);
+            if f.action(from).2 != state::THROW || ![from, from + 1, to, to + 1].iter().all(|&n| f.has(f.action(n).0)) {
+                continue;
+            }
+            place(&mut g, 0.8);
+            let seen = g[1].view();
+            g[0].mirror(&seen);
+            assert!(g[0].fight.throw(&data.all, 0, 1, from));
+            g[0].catch(10000);
+            let follows = (0..300).any(|t| {
+                g[0].steer(pad(if (5..8).contains(&t) { 8 } else { 0 }), Vec3::X);
+                g[0].step_grab(false);
+                g[0].me().action == to
+            });
+            if !follows {
+                bad.push(format!("{who}: throw {from:#x} does not go on with {to:#x}"));
+            }
+        }
         // a hold for each height catches the attack of its kind
         let mut caught_one = 0;
         for n in f.sets[19].iter().filter_map(|c| commands::action(c)).filter(|&n| f.action(n).2 == state::HOLD) {
