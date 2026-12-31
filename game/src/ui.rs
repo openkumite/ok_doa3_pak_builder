@@ -204,6 +204,8 @@ struct Screen<'a> {
     left: f32,
     top: f32,
     side: f32,
+    /// The controls are on the screen: their names instead of the keyboard's.
+    touch: bool,
 }
 impl Screen<'_> {
     fn xy(&self, x: f32, y: f32) -> [f32; 2] {
@@ -313,7 +315,20 @@ impl Screen<'_> {
         self.put("cmn1", [0., 0., 256., 32.], 41., 21., WHITE);
         self.mode(g.cursor, [61., 34.], 0.);
     }
+    /// A text with the names of buttons, "[P]", as the player has them.
+    fn keys(&self, text: &str) -> String {
+        const NAMES: [(&str, [&str; 2]); 6] = [
+            ("[P]", ["U", "P"]),
+            ("[K]", ["I", "K"]),
+            ("[F]", ["J", "F"]),
+            ("[T]", ["K", "T"]),
+            ("[Start]", ["Enter", "START"]),
+            ("[Back]", ["Esc", "SELECT"]),
+        ];
+        NAMES.iter().fold(text.to_owned(), |t, (name, to)| t.replace(name, to[usize::from(self.touch)]))
+    }
     fn info(&mut self, text: &str) {
+        let text = &self.keys(text);
         self.image("base5", [0., 0., 256., 32.], [-self.side, 430., 720. + 2. * self.side, 32.], WHITE);
         self.image("base6", [0., 0., 1., 20.], [-self.side, 430., self.side, 20.], WHITE);
         self.put("base6", [0., 0., 170., 20.], 0., 430., WHITE);
@@ -466,12 +481,12 @@ impl Screen<'_> {
             self.put("chr11", [u, v, u + 78., v + 66.], x - 9., y - 9., WHITE);
         }
         let turn = if g.com[side] { 0 } else { side };
-        let own = format!("U I  Costume     J  Player-{} / COM", side + 1);
+        let own = format!("[P] [K]  Costume     [F]  Player-{} / COM", side + 1);
         let other = format!("Player-{} chooses a character", turn + 1);
         self.info(match g.online.seat {
             Some(seat) if seat != turn => &other,
             None if side > 0 && g.mode() == Some(Mode::Versus) => &own,
-            _ => "Please choose a character     U I  Costume",
+            _ => "Please choose a character     [P] [K]  Costume",
         });
     }
     fn cell(i: usize) -> [f32; 2] {
@@ -537,7 +552,7 @@ impl Screen<'_> {
             self.text([360., 220.], 0.5, 1.2, WHITE, "WAITING FOR THE OTHERS");
             let here = format!("{} of {} players are here", o.connected.max(1), o.people());
             self.text([360., 260.], 0.5, 1., GREY, &here);
-            return self.info("Esc  Leaves the room");
+            return self.info("[Back]  Leaves the room");
         }
         let code: String = o.code.iter().map(|n| char::from(b'0' + n)).collect();
         let people = o.people().to_string();
@@ -582,10 +597,10 @@ impl Screen<'_> {
             0 => "One against one, two teams, or everybody against everybody",
             1 => "Here, or with others over the net",
             2 => "People in the room, the same for all. COM plays the rest",
-            CODE => "Left Right  Digit     U I  Changes it. The same for all",
-            SERVER if o.editing => "Type its address. Enter  Done",
-            SERVER => "A matchbox server that all reach. Enter  Changes it",
-            _ => "Enter  Goes on",
+            CODE => "Left Right  Digit     [P] [K]  Changes it. The same for all",
+            SERVER if o.editing => "Type its address. [Start]  Done",
+            SERVER => "A matchbox server that all reach. [Start]  Changes it",
+            _ => "[Start]  Goes on",
         });
     }
     fn options(&mut self, g: &Session) {
@@ -758,14 +773,15 @@ impl Screen<'_> {
                 self.word(
                     372.,
                     1.,
-                    match f.winner() {
+                    match f.best() {
                         None => "DRAW",
                         Some(1) if alone && f.finished() => "YOU LOSE",
                         _ => "WINNER",
                     },
                 );
-                if f.finished() && f.mode.ladder() && f.mode != Mode::Survival && f.winner() == Some(1) {
-                    self.text([360., 415.], 0.5, 1., WHITE, "CONTINUE ?     Enter  Yes     Esc  No");
+                if f.finished() && f.mode.ladder() && f.mode != Mode::Survival && f.champion() != Some(0) {
+                    let ask = self.keys("CONTINUE ?     [Start]  Yes     [Back]  No");
+                    self.text([360., 415.], 0.5, 1., WHITE, &ask);
                 }
             }
             Phase::Play | Phase::Drop(..) => {}
@@ -821,18 +837,19 @@ impl Screen<'_> {
         if f.list {
             self.text([360., 96.], 0.5, 1.1, WHITE, "COMMAND LIST");
             let rows = [
-                ("U", "Punch"),
-                ("I", "Kick"),
-                ("J", "Free: guard"),
-                ("J with a direction back", "Hold"),
-                ("K", "Throw"),
+                ("[P]", "Punch"),
+                ("[K]", "Kick"),
+                ("[F]", "Free: guard"),
+                ("[F] with a direction back", "Hold"),
+                ("[T]", "Throw"),
                 ("Ahead, ahead", "Dash"),
                 ("Up or down, tapped", "Sidestep"),
                 ("Up, held", "Jump"),
             ];
             for (i, (key, what)) in rows.into_iter().enumerate() {
                 let y = 140. + 30. * i as f32;
-                self.text([110., y], 0., 1., GREY, key);
+                let key = self.keys(key);
+                self.text([110., y], 0., 1., GREY, &key);
                 self.text([430., y], 0., 1., WHITE, what);
             }
             return;
@@ -869,9 +886,9 @@ impl Screen<'_> {
         self.text([48., 24.], 0., 1.1, WHITE, &f.name);
         self.text([48., 45.], 0., 0.8, GREY, &format!("{} / {}     {frames} frames", g.clip + 1, f.actions.len()));
         self.info(if g.paused {
-            "PAUSED     U I  Skip 10     J  Play     Enter  Character"
+            "PAUSED     [P] [K]  Skip 10     [F]  Play     [Start]  Character"
         } else {
-            "U I  Motion   J  Pause   K  Stage   Enter  Character"
+            "[P] [K]  Motion   [F]  Pause   [T]  Stage   [Start]  Character"
         });
         let done = (g.time % u32::from(frames)) as f32 / f32::from(frames);
         self.bar([0., 426., 720. * done, 3.], [104, 146, 208, 255]);
@@ -903,7 +920,8 @@ pub fn draw(data: &Catalog, g: &Session, [w, h]: [f32; 2]) -> Vec<Draw> {
     let tall = h.min(w * 0.75);
     let scale = [tall / 540., tall / 480.];
     let side = (w - scale[0] * 720.) / 2.;
-    let mut s = Screen { out: vec![], data, scale, left: side, top: (h - tall) / 2., side: side / scale[0] };
+    let touch = kumite_sdk::preferences().touch;
+    let mut s = Screen { out: vec![], data, scale, left: side, top: (h - tall) / 2., side: side / scale[0], touch };
     match g.page {
         Page::Title => s.opening(g),
         Page::Menu => s.modes(g),

@@ -69,7 +69,17 @@ fn close_to_walls(data: &Catalog) -> Result<()> {
                 for _ in 0..240 {
                     let (at, mid) = (at.to_vec(), (at[0] + at[1]) * 0.5);
                     c.follow(
-                        &Shot { at, mid, line, floor: arena.floor.high, top: 1.7, turn: 0., zoom: 1., high: 0. },
+                        &Shot {
+                            at,
+                            mid,
+                            line,
+                            floor: arena.floor.high,
+                            low: 0.,
+                            top: 1.7,
+                            turn: 0.,
+                            zoom: 1.,
+                            high: 0.,
+                        },
                         Some(&g),
                     );
                     if c.swap() {
@@ -169,8 +179,8 @@ fn four(data: &Catalog) -> Result<()> {
                 break;
             }
         }
-        let won = both[0].winner().context("nobody wins")?;
-        assert!(both[0].players.iter().all(|p| (p.doing == Doing::Win) <= (p.team == won)));
+        let won = both[0].winner();
+        assert!(both[0].players.iter().all(|p| (p.doing == Doing::Win) <= (Some(p.team) == won)));
     }
     eprintln!("fights of four: {ticks} ticks, {drops} drops");
     Ok(())
@@ -432,6 +442,9 @@ fn a_real_pak() -> Result<()> {
                 if mode.ladder() {
                     assert_eq!(app.session.page, Page::Clear);
                     press(&mut app, &[Key::Start])?;
+                    assert_eq!(app.session.page, Page::Clear, "gone before it was read");
+                    app.session.time = 60;
+                    press(&mut app, &[Key::Start])?;
                 } else {
                     let f = app.session.game.as_ref().context("no fight")?;
                     assert_eq!(f.mode, want);
@@ -447,4 +460,20 @@ fn a_real_pak() -> Result<()> {
     let all: usize = (0..STAGES.len()).map(|i| app.data.parts(i).len()).sum();
     assert_eq!(all, app.data.arenas.len(), "an arena is in two stages or in none");
     Ok(())
+}
+
+/// A drawn round counts for both, so that a match of nothing but draws ends; the rounds say who won it.
+#[test]
+fn draws_end() {
+    let mut f = Fight::new(Mode::Versus, &[0, 1], Rules::default());
+    f.rules.rounds = 2;
+    f.players.iter_mut().for_each(|p| p.hp = 0);
+    f.score();
+    assert_eq!((f.wins, f.finished(), f.champion()), ([1, 1, 0, 0], false, None));
+    f.score();
+    assert_eq!((f.wins, f.finished(), f.best()), ([2, 2, 0, 0], true, None));
+    // one round ahead, then a draw: theirs is the match
+    f.wins = [1, 0, 0, 0];
+    f.score();
+    assert_eq!((f.finished(), f.winner(), f.best()), (true, None, Some(0)));
 }

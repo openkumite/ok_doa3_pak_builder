@@ -28,8 +28,9 @@ pub struct Shot {
     pub mid: Vec2,
     /// From the left of the picture to the right.
     pub line: Vec2,
-    /// The floor between them, and the higher one's head over it.
+    /// The floor between them, and what of them is lowest and highest over it.
     pub floor: f32,
+    pub low: f32,
     pub top: f32,
     /// How far round it would like to be, how much nearer (1: as usual), and how much higher.
     pub turn: f32,
@@ -53,7 +54,7 @@ impl Camera {
         // how much of the way out is free there, for the middle and for both of them
         let free = |turn: f32| {
             let eye = mid + out(turn) * (d + CLEAR);
-            ground.map_or(1., |g| s.at.iter().fold(g.free(mid, eye), |f, p| f.min(g.free(mid.lerp(*p, 0.8), eye))))
+            ground.map_or(1., |g| s.at.iter().fold(g.sees(mid, eye), |f, p| f.min(g.sees(mid.lerp(*p, 0.8), eye))))
         };
         // the nearest way round that is (a little too near is better than round); it changes its mind only for a better one
         let ways = (0..39).map(|i| s.turn + ((i + 1) / 2) as f32 * if i % 2 == 0 { 0.16 } else { -0.16 });
@@ -65,14 +66,18 @@ impl Camera {
         let goal = ways.min_by(|a, b| cost(a).total_cmp(&cost(b))).unwrap_or(s.turn);
         self.turn = if self.set { self.turn + ((goal - self.turn) * 0.08).clamp(-0.05, 0.05) } else { goal };
         let away = out(self.turn);
-        let wall = ground.map_or(1., |g| g.free(mid, mid + away * (d + CLEAR)));
+        let wall = ground.map_or(1., |g| g.sees(mid, mid + away * (d + CLEAR)));
         let full = d;
         let d = ((d + CLEAR) * wall - CLEAR).max(1.6);
         let eye = mid + away * d;
         // (from too near it looks down on them)
         let up = s.floor + HIGH + s.high + (d - 5.).max(0.) * 0.25 + (full - d) * 0.4;
         let eye = Vec3::new(eye.x, up.max(ground.map_or(0., |g| g.height(eye)) + 0.35), eye.y);
-        let target = Vec3::new(mid.x, s.floor + HIGH + 0.6 * rise, mid.y);
+        // (the highest is in the picture, unless it is too near for both that and the lowest)
+        let half = eye.distance(Vec3::new(mid.x, eye.y, mid.y)) * (FOV * 0.5).tan();
+        let looks = (HIGH + 0.6 * rise).max((s.top - half * 0.9).min((s.low + s.top) * 0.5));
+        let target = Vec3::new(mid.x, s.floor + looks, mid.y);
+        let eye = eye + Vec3::Y * (looks - HIGH - 0.6 * rise) * 0.5;
         if self.set {
             self.eye += (eye - self.eye) * 0.14;
             self.target += (target - self.target) * 0.2;
@@ -125,6 +130,7 @@ mod tests {
             at: vec![Vec2::new(-gap / 2., 0.), Vec2::new(gap / 2., 0.)],
             line: Vec2::X,
             floor: 2.,
+            low: 0.,
             top: 1.7,
             turn: 0.,
             zoom: 1.,
@@ -133,6 +139,20 @@ mod tests {
         let mut c = Camera::default();
         c.follow(&shot(1.2), None);
         assert!((c.eye.z - NEAR).abs() < 1e-3 && c.eye.y > 2.5 && c.target.y > 2.5, "{}", c.eye);
+        for _ in 0..200 {
+            c.follow(&shot(4.6), None);
+        }
+        // one thrown high up is in it, and so is one it cannot get away from
+        c.follow(&Shot { top: 4., ..shot(1.2) }, None);
+        for _ in 0..200 {
+            c.follow(&Shot { top: 4., ..shot(1.2) }, None);
+        }
+        let high = |c: &Camera, y: f32| {
+            let (look, to) = ((c.target - c.eye).normalize(), (Vec3::new(0., y, 0.) - c.eye).normalize());
+            look.angle_between(to)
+        };
+        assert!(high(&c, 5.9) < FOV / 2., "{} {}", c.eye, c.target);
+        c.cut();
         for _ in 0..200 {
             c.follow(&shot(4.6), None);
         }
