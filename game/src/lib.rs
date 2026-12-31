@@ -1,13 +1,15 @@
 //! Matches with the disc's own moves, here or online, and a motion gallery.
 #![cfg_attr(not(feature = "game"), allow(dead_code))] // another pak takes only a part of it
+pub mod ambience;
 mod camera;
 pub mod cloth;
 mod commands;
-pub mod data;
+mod data;
 pub mod fight;
 mod four;
 mod glb;
 pub mod ground;
+mod movie;
 mod online;
 mod seen;
 mod ui;
@@ -18,20 +20,27 @@ use fight::{Cue, Event, Fight, Mode, Rules};
 use kumite_sdk::{self as sdk, Game, Input, Key, MusicFile, TouchButton, TouchPlace, button};
 use serde::Deserialize;
 
-/// The disc's modes in its order, and what it says of them. (Tag, team and theater are locked: not made yet)
+/// The disc's modes in its order, and what it says of them.
 const MENU: [(Option<Mode>, &str); 10] = [
     (Some(Mode::Story), "You will follow the story through the ending"),
     (Some(Mode::Attack), "You'll try to finish the game in the shortest time"),
     (Some(Mode::Survival), "You will fight to maximize your point score"),
-    (None, "Two characters join forces and fight as a team"),
-    (None, "Devise a team and fight against another team"),
+    (Some(Mode::Tag), "Two characters join forces and fight as a team"),
+    (Some(Mode::Team), "Devise a team and fight against another team"),
     (Some(Mode::Versus), "One player to fight against another"),
     (Some(Mode::Watch), "You can watch computer characters' battle"),
     (Some(Mode::Practice), "You can practice from basic to advanced techniques"),
     (None, "You can watch ending movies"),
     (None, "You can configure the various settings in the game"),
 ];
+const TAG: usize = 3;
+const TEAM: usize = 4;
 const VERSUS: usize = 5;
+const THEATER: usize = 8;
+/// The theater's movies are in rows of so many.
+const SEATS: usize = 6;
+/// So many fighters at most: two teams of five.
+const PICKS: usize = 10;
 const OPTIONS: usize = 9;
 const OPTIONS_LEN: usize = 4;
 /// The stage select's: which row of its names and which picture (sheet, column, row), and the arenas there.
@@ -79,6 +88,16 @@ pub struct Catalog {
     #[serde(skip)]
     sizes: Vec<[f32; 2]>,
     pub music: Vec<Song>,
+    /// The endings, and `opening` and `staff`. (none in a pak that left them out)
+    #[serde(default)]
+    pub movies: Vec<Film>,
+}
+#[derive(Deserialize)]
+pub struct Film {
+    /// Whose ending it is: the disc's short name.
+    pub id: String,
+    file: String,
+    pub seconds: f32,
 }
 #[derive(Deserialize)]
 pub struct Arena {
@@ -88,6 +107,9 @@ pub struct Arena {
     pub floor: Floor,
     pub light: Lights,
     pub falls: Option<ground::Falls>,
+    /// What is heard there by itself.
+    #[serde(default)]
+    sounds: Vec<ambience::Sound>,
 }
 /// Towards each light and its color, the strongest first; the fog's color and from where to where it thickens.
 #[derive(Deserialize)]
@@ -184,6 +206,13 @@ impl Catalog {
         let [sheet, u, v] = STAGES[self.stage(arena)?].1;
         Some((self.picture(&format!("stg{sheet}"))?, [90 * u as u32, 64 * v as u32, 90, 64]))
     }
+    fn movie(&self, id: &str) -> Option<usize> {
+        self.movies.iter().position(|m| m.id == id)
+    }
+    /// Whose ending a movie is.
+    pub fn star(&self, film: &Film) -> Option<usize> {
+        self.fighters.iter().position(|f| f.id == film.id)
+    }
     fn picture(&self, name: &str) -> Option<&str> {
         Some(&self.pictures.iter().find(|p| p.name == name)?.file)
     }
@@ -206,12 +235,21 @@ enum Page {
     Title,
     Menu,
     Options,
-    /// Versus: how many, and where.
+    /// Versus, tag and team: how many, and where.
     Party,
     Select(usize),
     Stage,
     Gallery,
+    Theater,
+    /// Plays one of `Catalog::movies`, and what comes after it.
+    Movie(usize, After),
     Battle,
+    Clear,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum After {
+    Title,
+    Theater,
     Clear,
 }
 struct Session {
@@ -222,8 +260,8 @@ struct Session {
     /// Which way the last choice went, for what slides.
     way: isize,
     options: [usize; OPTIONS_LEN],
-    /// Of a fight of two only the first two count.
-    picks: [Pick; 4],
+    /// Of a fight of two only the first two count; of two teams the sides' in turn.
+    picks: [Pick; PICKS],
     /// Which players of a versus fight the computer plays.
     com: [bool; 4],
     online: online::Online,
@@ -241,12 +279,17 @@ struct Session {
     /// The same, but nothing sets it back.
     age: u32,
     /// The fighters and the arena as they were chosen: a fight changes them (equal costumes, a ladder, the demo).
-    chosen: Option<([Pick; 4], usize)>,
+    chosen: Option<([Pick; PICKS], usize)>,
     clip: u16,
+    /// The theater's.
+    seat: usize,
+    /// Whether the title showed the opening the last time it was left alone.
+    opened: bool,
     paused: bool,
     yaw: f32,
     zoom: f32,
     track: Option<String>,
+    ambience: ambience::Ambience,
 }
 /// The options: what each can be, in the disc's words.
 const CHOICES: [(&str, &str, &[&str]); OPTIONS_LEN] = [
@@ -286,7 +329,7 @@ impl Default for Session {
             row: 0,
             way: 0,
             options: options().unwrap_or([1, 1, 2, 2]),
-            picks: [0, 9, 1, 10].map(|id| Pick { id, costume: 0 }),
+            picks: [0, 9, 1, 10, 3, 5, 15, 12, 16, 14].map(|id| Pick { id, costume: 0 }),
             com: [false, true, true, true],
             online: online::Online::load(),
             stage: 0,
@@ -300,15 +343,18 @@ impl Default for Session {
             age: 0,
             chosen: None,
             clip: 0,
+            seat: 0,
+            opened: false,
             paused: false,
             yaw: 0.34,
             zoom: 3.6,
             track: None,
+            ambience: Default::default(),
         }
     }
 }
 /// The disc's own settings (0x21B4C0): of the music, the effects, the voices.
-const VOLUMES: [f32; 3] = [0.8, 0.28, 0.21];
+pub const VOLUMES: [f32; 3] = [0.8, 0.28, 0.21];
 
 /// `who` the players' fighters are.
 fn cue(data: &Catalog, who: &[usize], cue: Cue) {
@@ -316,6 +362,7 @@ fn cue(data: &Catalog, who: &[usize], cue: Cue) {
     let (bank, id, volume, voice) = match cue {
         Cue::Voice(i, id) => (data.fighters[who[i]].voice.as_str(), id, VOLUMES[2], Some(i as u8)),
         Cue::Common(id) => ("fight_se", id, VOLUMES[1], None),
+        Cue::Speech(i, id) => ("line", id, VOLUMES[2], Some(i as u8)),
         Cue::Line(id) => ("line", id, VOLUMES[2], None),
     };
     let path = format!("assets/doa3/sounds/{bank}_{id:03}.flac");
@@ -350,7 +397,7 @@ impl Session {
     fn place(&self, data: &Catalog) -> usize {
         match self.page {
             Page::Title => data.arena("sea"),
-            Page::Menu | Page::Options | Page::Party => data.arena("bea"),
+            Page::Menu | Page::Options | Page::Party | Page::Theater => data.arena("bea"),
             _ => self.below.unwrap_or(self.arena),
         }
     }
@@ -359,12 +406,30 @@ impl Session {
     }
     /// How many fight.
     fn count(&self) -> usize {
-        if self.cursor == VERSUS && self.online.battle > 0 { 4 } else { 2 }
+        match self.cursor {
+            TAG => 4,
+            TEAM => 2 * self.online.size,
+            VERSUS if self.online.battle > 0 => 4,
+            _ => 2,
+        }
+    }
+    /// The page before the fighters' asks who meets, and where.
+    fn meets(&self) -> bool {
+        matches!(self.cursor, TAG | TEAM | VERSUS)
+    }
+    /// Whose choice the fighter `pick` is.
+    fn owner(&self, pick: usize) -> usize {
+        if self.cursor == VERSUS { pick } else { pick % 2 }
     }
     fn rules(&self, mode: Mode) -> Rules {
         let [skill, rounds, life, time] = self.options;
         Rules {
-            rounds: if mode == Mode::Survival { 1 } else { rounds as u8 + 1 },
+            rounds: match mode {
+                Mode::Survival => 1,
+                // (as many as there are to beat)
+                Mode::Team => self.online.size as u8,
+                _ => rounds as u8 + 1,
+            },
             life: 120 + 60 * life as u16,
             time: 60 * [30, 40, 60, 99, 0][time],
             skill: skill as u8,
@@ -392,8 +457,9 @@ impl Session {
     }
     fn music(&mut self, data: &Catalog) {
         let name = match self.page {
+            Page::Movie(i, _) => format!("movie {i}"),
             Page::Title | Page::Clear => "021".into(),
-            Page::Menu | Page::Options | Page::Party | Page::Select(_) | Page::Stage => "017".into(),
+            Page::Menu | Page::Options | Page::Party | Page::Select(_) | Page::Stage | Page::Theater => "017".into(),
             Page::Gallery => "019".into(),
             // the opponent's song
             Page::Battle => format!("{:03}", data.fighters[self.picks[1].id].song),
@@ -402,12 +468,16 @@ impl Session {
             return;
         }
         let song = data.music.iter().find(|s| s.name == name);
-        let path = song.map(|s| format!("assets/{}", s.file));
+        let film = if let Page::Movie(i, _) = self.page { data.movies.get(i) } else { None };
+        let path = match film {
+            Some(m) => Some(format!("assets/{}.flac", m.file)),
+            None => song.map(|s| format!("assets/{}", s.file)),
+        };
         let loop_at = song.and_then(|s| s.repeat).map_or(0., |r| r[0]);
         sdk::music_file(path.as_deref().map(|path| MusicFile {
             path,
             gain: VOLUMES[0],
-            looped: true,
+            looped: film.is_none(),
             start: 0.,
             loop_at,
         }));
@@ -431,7 +501,13 @@ impl Session {
         }
         // (nobody looks like another, as long as there are costumes)
         let party = matches!(mode, Mode::Teams | Mode::Free);
-        let count = if party { 4 } else { 2 };
+        let count = if mode.bench() {
+            self.count()
+        } else if party {
+            4
+        } else {
+            2
+        };
         for i in 1..count {
             let n = data.fighters[self.picks[i].id].costumes.len();
             for _ in 1..n {
@@ -441,13 +517,13 @@ impl Session {
             }
         }
         let mut fight = Fight::new(mode, &self.picks.map(|p| p.id)[..count], self.rules(mode));
-        if party {
+        if party || mode.bench() {
             fight.com = self.com;
         }
         // (over the net all computers need the same: how long this page has been open, not since when they are on)
         fight.seed ^= if self.online.open { self.time } else { sdk::random() as u32 };
         // (two people here share the keyboard)
-        let people = fight.com[..count].iter().filter(|c| !**c).count();
+        let people = fight.com[..fight.players.len()].iter().filter(|c| !**c).count();
         let share = people > 1 && mode != Mode::Practice && !self.online.open;
         if let Some(was) = self.game.as_ref().filter(|f| mode == Mode::Survival && f.mode == mode && self.bout > 0) {
             // a fifth of the life comes back
@@ -492,7 +568,9 @@ impl Session {
                     if (mode == Mode::Survival && !won)
                         || (mode.ladder() && mode != Mode::Survival && self.bout == LADDER)
                     {
-                        self.go(Page::Clear);
+                        // (Ein and Genra have no ending)
+                        let ending = data.movie(&data.fighters[self.picks[0].id].id).filter(|_| mode == Mode::Story);
+                        self.go(ending.map_or(Page::Clear, |i| Page::Movie(i, After::Clear)));
                     } else {
                         self.start(data, mode);
                     }
@@ -528,12 +606,30 @@ impl Session {
             if let Some(&(_, key)) = input.keys.first() {
                 self.press(data, key);
             } else if self.page == Page::Title && self.time == IDLE {
-                self.demo(data);
+                // the opening and a fight in turn
+                self.opened = !self.opened;
+                match data.movie("opening").filter(|_| self.opened) {
+                    Some(i) => self.go(Page::Movie(i, After::Title)),
+                    None => self.demo(data),
+                }
+            } else if let Page::Movie(i, after) = self.page
+                && self.time as f32 / 60. > data.movies[i].seconds
+            {
+                self.leave(after);
             } else if self.page == Page::Stage && self.time == WAIT {
                 self.settle(data);
             }
         }
         self.music(data);
+        let heard = self.game.as_ref().filter(|f| self.page == Page::Battle && !f.paused).map(|_| self.place(data));
+        self.ambience.tick(heard.map(|i| (i, data.arenas[i].sounds.as_slice())));
+    }
+    fn leave(&mut self, movie: After) {
+        self.go(match movie {
+            After::Title => Page::Title,
+            After::Theater => Page::Theater,
+            After::Clear => Page::Clear,
+        });
     }
     /// Two at random, by themselves.
     fn demo(&mut self, data: &Catalog) {
@@ -549,7 +645,8 @@ impl Session {
         let delta = if matches!(key, Key::Up | Key::Left | Key::Button(0)) { -1 } else { 1 };
         let aside = matches!(key, Key::Left | Key::Right);
         let confirm = matches!(key, Key::Start | Key::Button(2 | 3));
-        let locked = self.page == Page::Menu && confirm && self.mode().is_none() && self.cursor != OPTIONS;
+        let shows = self.cursor == OPTIONS || (self.cursor == THEATER && !data.movies.is_empty());
+        let locked = self.page == Page::Menu && confirm && self.mode().is_none() && !shows;
         cue(
             data,
             &[],
@@ -573,7 +670,11 @@ impl Session {
                 }
                 Key::Back => self.go(Page::Title),
                 _ if confirm && self.cursor == OPTIONS => self.go(Page::Options),
-                _ if confirm && self.cursor == VERSUS => self.go(Page::Party),
+                _ if confirm && self.cursor == THEATER && shows => self.go(Page::Theater),
+                _ if confirm && self.meets() => {
+                    self.online.enter(self.cursor);
+                    self.go(Page::Party);
+                }
                 _ if confirm && !locked => self.go(Page::Select(0)),
                 _ => {}
             },
@@ -617,12 +718,13 @@ impl Session {
                     p.costume = cycle(p.costume, delta, data.fighters[p.id].costumes.len());
                     self.time = 0;
                 }
-                Key::Button(2) if side > 0 && self.cursor == VERSUS && !self.online.open => {
-                    self.com[side] = !self.com[side];
+                Key::Button(2) if self.owner(side) > 0 && self.meets() && !self.online.open => {
+                    let who = self.owner(side);
+                    self.com[who] = !self.com[who];
                 }
                 Key::Back => self.go(match side.checked_sub(1) {
                     Some(before) => Page::Select(before),
-                    None if self.cursor == VERSUS => Page::Party,
+                    None if self.meets() => Page::Party,
                     None => Page::Menu,
                 }),
                 _ if confirm => match (self.mode(), side) {
@@ -679,6 +781,21 @@ impl Session {
                 Key::Button(3) => self.arena = cycle(self.arena, 1, data.arenas.len()),
                 _ => {}
             },
+            Page::Theater => match key {
+                Key::Left | Key::Right => self.seat = cycle(self.seat, delta, data.movies.len()),
+                Key::Up | Key::Down => {
+                    // (the last row may be shorter)
+                    let rows = data.movies.len().div_ceil(SEATS);
+                    let to = cycle(self.seat / SEATS, delta, rows) * SEATS + self.seat % SEATS;
+                    self.seat = to.min(data.movies.len() - 1);
+                }
+                Key::Back => self.go(Page::Menu),
+                _ if confirm => self.go(Page::Movie(self.seat, After::Theater)),
+                _ => {}
+            },
+            // (nor this by one of the fight before it)
+            Page::Movie(_, After::Clear) if self.time < 45 => {}
+            Page::Movie(_, after) => self.leave(after),
             // (not by a blow that came too late)
             Page::Clear if self.time < 45 => {}
             Page::Clear => self.go(Page::Menu),
@@ -691,6 +808,7 @@ struct Player {
     data: Catalog,
     session: Session,
     view: view::View,
+    movie: Option<movie::Movie>,
 }
 impl Player {
     fn open() -> Result<Self> {
@@ -703,10 +821,22 @@ impl Player {
         let mut session = Session::default();
         session.go(Page::Title);
         session.music(&data);
-        Ok(Self { data, session, view: Default::default() })
+        Ok(Self { data, session, view: Default::default(), movie: None })
     }
     fn draw(&mut self, size: [f32; 2]) -> Result<()> {
-        self.view.draw(&self.data, &self.session, size[0] / size[1].max(1.))?;
+        if let Page::Movie(i, _) = self.session.page {
+            let film = &self.data.movies[i];
+            if self.movie.as_ref().is_none_or(|m| m.id != film.id) {
+                sdk::scene::show(None);
+                self.movie = Some(movie::Movie::open(film)?);
+            }
+            if let Some(m) = &mut self.movie {
+                m.play(self.session.time as f32 / 60.)?;
+            }
+        } else {
+            self.movie = None;
+            self.view.draw(&self.data, &self.session, size[0] / size[1].max(1.))?;
+        }
         sdk::draw(ui::draw(&self.data, &self.session, size));
         Ok(())
     }

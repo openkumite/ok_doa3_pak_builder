@@ -20,7 +20,6 @@ pub mod state {
     pub const GUARD: u8 = 7;
     pub const STUN: u8 = 8;
     pub const FALL: u8 = 9;
-    pub const TAUNT: u8 = 13;
     pub const STOMP: u8 = 14;
     pub const GRAB: u8 = 16;
     pub fn strikes(s: u8) -> bool {
@@ -118,6 +117,8 @@ pub struct Common {
 
 #[derive(Deserialize)]
 pub struct Fighter {
+    /// The disc's short name.
+    pub id: String,
     pub name: String,
     /// Nationality, sex, birthday, blood type, height and weight, sizes, style, occupation, food, hobby.
     pub profile: Vec<String>,
@@ -199,6 +200,10 @@ pub fn ground(face: Vec2, x: f32, z: f32) -> Vec2 {
 }
 
 impl Fighter {
+    /// The high byte of the clips of their voice.
+    pub fn voice_slot(&self) -> Option<u16> {
+        self.cries.first().map(|c| c >> 8)
+    }
     /// Reads the motions with `read`, where the engine does not have this pack for its own.
     pub fn open(&self, read: &dyn Fn(&str) -> Result<Vec<u8>>) -> Result<()> {
         for (own, file) in [(&self.own, &self.motions), (&self.common.own, &self.common.motions)] {
@@ -299,6 +304,11 @@ impl Fighter {
         self.actions.iter().position(|a| a.2 == state::GRAB && a.3 == 0).map(|n| n as u16)
     }
     /// The first action of state `s` that command set `set` can start.
+    /// Their motions for when they have won, mostly with a line of theirs. (the disc has one or two of each; no command
+    /// leads to some)
+    pub fn poses(&self) -> Vec<u16> {
+        (650..660).chain(690..699).filter(|&m| self.has(m)).collect()
+    }
     pub fn first(&self, set: usize, s: u8) -> Option<u16> {
         let acts = self.sets.get(set)?.iter().filter_map(|c| crate::commands::action(c));
         acts.into_iter().find(|&a| self.action(a).2 == s)

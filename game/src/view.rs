@@ -1100,9 +1100,11 @@ impl View {
             (s.eye, s.target) = ((f.camera.eye + jolt).into(), (f.camera.target + jolt).into());
             rim(&mut s);
             let (mut low, mut high) = (Vec3::MAX, Vec3::MIN);
-            for (i, p) in f.players.iter().enumerate().filter(|p| !p.1.gone) {
+            // (of a team battle's ten only two are here)
+            let leaving = f.leaving.iter().map(|l| &l.0);
+            for p in f.players.iter().filter(|p| !p.gone).chain(leaving) {
                 let bones = p.seen(&data.fighters);
-                self.model(i + 1, data.model(g.picks[i]), None)?.act(&mut s, &bones, p.floor)?;
+                self.model(p.pick % 4 + 1, data.model(g.picks[p.pick]), None)?.act(&mut s, &bones, p.floor)?;
                 let at = Vec3::new(p.pos.x, p.floor, p.pos.y);
                 (low, high) = (low.min(at), high.max(at));
             }
@@ -1128,7 +1130,9 @@ impl View {
             for i in side & !1..=side {
                 let file = data.model(g.picks[i]);
                 // while the cursor runs over the faces nobody is loaded
-                if (i == side && g.time <= crate::WAIT) && self.slots[i + 1].as_ref().is_none_or(|m| m.file != *file) {
+                if (i == side && g.time <= crate::WAIT)
+                    && self.slots[i % 4 + 1].as_ref().is_none_or(|m| m.file != *file)
+                {
                     continue;
                 }
                 let f = &data.fighters[g.picks[i].id];
@@ -1153,12 +1157,12 @@ impl View {
                 bones.iter_mut().for_each(|b| b.1 += by);
                 // (nobody reaches into the other's box: the edge is under the page between them)
                 let between = if i % 2 == 0 { [f32::MIN, 0.] } else { [0., f32::MAX] };
-                self.model(i + 1, file, None)?.act_between(&mut s, &bones, by.y, between)?;
+                self.model(i % 4 + 1, file, None)?.act_between(&mut s, &bones, by.y, between)?;
             }
         } else {
             let t = g.age as f32 * 0.003;
             // (the modes: over the beach to the sea)
-            let calm = matches!(g.page, Page::Menu | Page::Options | Page::Party);
+            let calm = matches!(g.page, Page::Menu | Page::Options | Page::Party | Page::Theater);
             let yaw = if calm { 0.42 + 0.12 * t.sin() } else { t };
             s.eye = (stand + Vec3::new(4.5 * yaw.sin(), 1.5, 4.5 * yaw.cos())).into();
             s.target = (stand + Vec3::Y).into();

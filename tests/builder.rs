@@ -28,7 +28,7 @@ fn describes_the_disc_and_embeds_the_game() {
     let [disc] = game.inputs else { panic!("expected one image") };
     assert_eq!((game.id, game.data, game.version), ("doa3", 1, env!("CARGO_PKG_VERSION")));
     assert_eq!((disc.id, disc.required, disc.kind), ("doa3", true, InputKind::Image));
-    assert_eq!(disc.optional.iter().map(|o| o.id).collect::<Vec<_>>(), ["music"]);
+    assert_eq!(disc.optional.iter().map(|o| o.id).collect::<Vec<_>>(), ["music", "movies"]);
     let wasm = Doa3.logic();
     assert!(wasm.starts_with(b"\0asm"));
     for export in ["kumite_api", "kumite_start", "kumite_tick", "kumite_draw"] {

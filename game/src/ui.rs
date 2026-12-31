@@ -1,6 +1,6 @@
 //! The menus and the fight's bars, of the disc's own pictures at the places it has them: 720 x 480 on a 4:3 picture.
 use crate::{
-    CHOICES, COLUMNS, Catalog, MENU, OPTIONS, Page, STAGES, Session,
+    CHOICES, COLUMNS, Catalog, MENU, OPTIONS, Page, SEATS, STAGES, Session, TAG, TEAM, THEATER,
     camera::FOV,
     fight::{Fight, Mode, PAUSE, Phase},
     online::{BATTLES, CODE, PLACES, ROWS, SERVER},
@@ -17,19 +17,22 @@ const PANEL: Color = [44, 44, 47, 255];
 /// The four players' (`chr9`, `chr11`).
 const COLORS: [Color; 4] = [[90, 160, 255, 255], [255, 84, 84, 255], [70, 214, 130, 255], [250, 230, 70, 255]];
 /// The pictures of the pack that are used here; a texture's number is its place, from 1 on.
-pub const PICTURES: [&str; 76] = [
+pub const PICTURES: [&str; 100] = [
     "base5", "base6", "base7", "base8", "demo0", "demo1", "demo2", "demo9", "demo10", "cmn0", "cmn1", "cmn2", "cmn3",
-    "cmn4", "cmn6", "cmn7", "cmn9", "mod0", "mod1", "mod2", "mod3", "mod4", "mod5", "mod6", "mod7", "mod8", "mod9",
-    "mod10", "chr0", "chr1", "chr2", "chr4", "chr5", "chr6", "chr8", "chr9", "chr11", "stg0", "stg1", "stg2", "stg3",
-    "stg4", "stg5", "stg6", "stg7", "stg8", "stg9", "game0", "game2", "game3", "game9", "game11", "game12", "game19",
-    "game21", "game22", "game26", "game27", "plate0", "plate1", "plate2", "plate3", "plate4", "plate5", "plate6",
-    "plate7", "plate8", "plate9", "plate10", "plate11", "plate12", "plate13", "plate14", "plate15", "plate16",
-    "plate17",
+    "cmn4", "cmn6", "cmn7", "cmn8", "cmn9", "mod0", "mod1", "mod2", "mod3", "mod4", "mod5", "mod6", "mod7", "mod8",
+    "mod9", "mod10", "chr0", "chr1", "chr2", "chr4", "chr5", "chr6", "chr8", "chr9", "chr11", "chr13", "stg0", "stg1",
+    "stg2", "stg3", "stg4", "stg5", "stg6", "stg7", "stg8", "stg9", "game0", "game2", "game3", "game9", "game11",
+    "game12", "game19", "game21", "game22", "game26", "game27", "plate0", "plate1", "plate2", "plate3", "plate4",
+    "plate5", "plate6", "plate7", "plate8", "plate9", "plate10", "plate11", "plate12", "plate13", "plate14", "plate15",
+    "plate16", "plate17", "team0", "team4", "team5", "the0", "the1", "the2", "the3", "the4", "the5", "the6", "the7",
+    "the8", "the9", "the10", "the11", "the12", "the13", "the14", "the15", "the16", "the17", "the18",
 ];
 /// The texture over a fight, made in `view::pictures`.
 pub const CORNERS: u32 = PICTURES.len() as u32 + 1;
 /// The face the disc does not have, made there too.
 pub const GENRA: u32 = CORNERS + 1;
+/// The movie that plays.
+pub const MOVIE: u32 = GENRA + 1;
 /// The menus' letters: sheet (`base7`, `base8`), place and width; 20 high.
 const LETTERS: [(char, u8, f32, f32, f32); 77] = [
     ('A', 0, 0., 1., 15.),
@@ -295,6 +298,7 @@ impl Screen<'_> {
                 self.put("cmn6", [0., 0., 256., 36.], 345., 34., WHITE);
                 self.put("cmn6", [0., 36., 80., 72.], 601., 34., WHITE);
             }
+            Page::Theater => self.put("cmn8", [0., 0., 256., 36.], 383., 34., WHITE),
             Page::Stage => self.put("cmn6", [0., 72., 256., 108.], 388., 34., WHITE),
             _ => self.put("cmn7", [0., 0., 256., 36.], 383., 34., WHITE),
         }
@@ -371,16 +375,55 @@ impl Screen<'_> {
                 [x - size / 2., 350. - size / 2., size, size],
                 [255, 255, 255, light],
             );
-            if MENU[i].0.is_none() && i != OPTIONS {
+            let locked = MENU[i].0.is_none() && i != OPTIONS && !(i == THEATER && !s.data.movies.is_empty());
+            if locked {
                 s.image("mod10", [0., 0., 64., 64.], [x + 14., 352., 32., 32.], [255, 255, 255, light]);
             }
         });
         self.mode(now, [360., 390.], 0.5);
-        self.info(if g.mode().is_none() && now != OPTIONS && g.time > 90 {
-            "Not in this version yet"
+        self.info(if now == THEATER && self.data.movies.is_empty() {
+            "The movies were left out of this pak"
         } else {
             MENU[now].1
         });
+    }
+    fn theater(&mut self, g: &Session) {
+        self.shade();
+        self.head(g);
+        self.title(g.page);
+        self.chosen(g);
+        let data = self.data;
+        for (i, m) in data.movies.iter().enumerate() {
+            let (x, y) = (52. + 105. * (i % SEATS) as f32, 98. + 84. * (i / SEATS) as f32);
+            let on = i == g.seat;
+            let tint = if on { WHITE } else { [170, 170, 172, 255] };
+            if data.star(m).is_some() {
+                self.put(&format!("the{i}"), [0., 0., 92., 62.], x, y, tint);
+            } else {
+                // (the disc's own page has no picture for these two)
+                self.bar([x, y, 92., 62.], PANEL);
+                self.text([x + 46., y + 31.], 0.5, 0.8, tint, &m.id.to_uppercase());
+            }
+        }
+        if let Some(m) = data.movies.get(g.seat) {
+            let (x, y) = (52. + 105. * (g.seat % SEATS) as f32, 98. + 84. * (g.seat / SEATS) as f32);
+            self.put("the17", [0., 0., 128., 128.], x - 11., y - 11., WHITE);
+            if let Some(who) = data.star(m) {
+                let row = 14. * who as f32;
+                self.put("chr5", [0., row, 125., row + 14.], 547., 376., WHITE);
+            }
+            let seconds = m.seconds as u32;
+            self.text([672., 402.], 1., 0.8, GREY, &format!("{}:{:02}", seconds / 60, seconds % 60));
+        }
+        self.info("You can watch ending movies     [Start]  Plays     [Back]  Mode select");
+    }
+    /// A movie, as wide as it is high enough: its pixels are not square.
+    fn movie(&mut self, g: &Session) {
+        self.band(-self.top / self.scale[1], 480. + 2. * self.top / self.scale[1], [0, 0, 0, 255]);
+        if g.time > 1 {
+            let at = self.rect([0., 0., 720., 480.]);
+            self.out.push(Draw::Image { texture: MOVIE, at, from: [0., 0., 1., 1.], tint: WHITE });
+        }
     }
     /// The picture behind is darker towards its foot.
     fn shade(&mut self) {
@@ -440,13 +483,19 @@ impl Screen<'_> {
                 continue;
             }
             let player = first + i;
+            let owner = g.owner(player);
             let com = match g.mode() {
                 Some(Mode::Watch) => true,
-                Some(Mode::Versus) => g.com[player],
+                _ if g.meets() => g.com[owner],
                 _ => player > 0,
             };
-            let row = if com { 48. } else { 12. * player as f32 };
+            let row = if com { 48. } else { 12. * owner as f32 };
             self.put("chr9", [0., row, 82., row + 12.], [54., 584.][i], 78., WHITE);
+            if owner != player || g.count() > 4 {
+                // which of the side it is
+                let n = 10. * (player / 2) as f32;
+                self.put("chr13", [n, 48., n + 10., 60.], [142., 570.][i], 78., WHITE);
+            }
             if player > side {
                 continue;
             }
@@ -475,17 +524,19 @@ impl Screen<'_> {
         let at = self.rect([x, y, 60., 48.]);
         self.out.push(Draw::Image { texture: GENRA, at, from: [0., 0., 1., 1.], tint: WHITE });
         // (the frames are around 60 x 48, their light over it)
-        for i in (0..=side).rev() {
-            let [x, y] = Self::cell(g.picks[i].id);
+        for pick in (0..=side).rev() {
+            let [x, y] = Self::cell(g.picks[pick].id);
+            let i = g.owner(pick);
             let (u, v) = (78. * (i % 3) as f32, 66. * (i / 3) as f32);
             self.put("chr11", [u, v, u + 78., v + 66.], x - 9., y - 9., WHITE);
         }
-        let turn = if g.com[side] { 0 } else { side };
-        let own = format!("[P] [K]  Costume     [F]  Player-{} / COM", side + 1);
+        let owner = g.owner(side);
+        let turn = if g.com[owner] { 0 } else { owner };
+        let own = format!("[P] [K]  Costume     [F]  Player-{} / COM", owner + 1);
         let other = format!("Player-{} chooses a character", turn + 1);
         self.info(match g.online.seat {
             Some(seat) if seat != turn => &other,
-            None if side > 0 && g.mode() == Some(Mode::Versus) => &own,
+            None if owner > 0 && g.meets() => &own,
             _ => "Please choose a character     [P] [K]  Costume",
         });
     }
@@ -556,8 +607,10 @@ impl Screen<'_> {
         }
         let code: String = o.code.iter().map(|n| char::from(b'0' + n)).collect();
         let people = o.people().to_string();
+        let size = o.size.to_string();
+        let first = if o.mode == TEAM { ("TEAM MEMBERS", size.as_str()) } else { ("BATTLE", BATTLES[o.battle]) };
         let rows = [
-            ("BATTLE", BATTLES[o.battle]),
+            first,
             ("PLAY ON", PLACES[o.place]),
             ("PLAYERS", &people),
             ("ROOM CODE", &code),
@@ -594,6 +647,8 @@ impl Screen<'_> {
         }
         self.info(match o.row {
             _ if !o.note.is_empty() => &o.note,
+            0 if o.mode == TEAM => "Please choose the number of team members",
+            1 if o.mode == TAG => "Two characters enter the battle as a tag team",
             0 => "One against one, two teams, or everybody against everybody",
             1 => "Here, or with others over the net",
             2 => "People in the room, the same for all. COM plays the rest",
@@ -680,6 +735,9 @@ impl Screen<'_> {
         let wide = PLATES[f.players[i].fighter];
         let tint = if f.players.len() > 2 { COLORS[i] } else { [214, 214, 218, 255] };
         self.put(&plate, [0., 0., wide, 16.], if right { 662. - wide } else { 58. }, 51. + down, tint);
+        if f.mode.bench() {
+            self.bench(f, i, down);
+        }
         // (a team's rounds are at its first)
         let team = f.players[i].team;
         for k in 0..if f.players[..i].iter().any(|p| p.team == team) { 0 } else { f.rules.rounds } {
@@ -694,6 +752,85 @@ impl Screen<'_> {
             }
             self.put("game2", [26., 49., 43., 67.], x - 8.5, 57.5 + down, WHITE);
         }
+    }
+    /// Who waits on side `i`: in a tag battle the partner's life, and what can come back; in a team battle their faces.
+    fn bench(&mut self, f: &Fight, i: usize, down: f32) {
+        let right = i == 1;
+        if f.mode == Mode::Tag {
+            let Some(w) = f.bench[i].first() else { return };
+            let life = f32::from(f.rules.life);
+            let mut bar = |from: f32, to: f32, y: f32, h: f32, color: Color| {
+                // (it empties from the outer end, as the big one)
+                let (a, b) = (176. * (1. - to), 176. * (1. - from));
+                let x = if right { 662. - b } else { 58. + a };
+                self.bar([x, y + down, b - a, h], color);
+            };
+            bar(0., 1., 74., 9., [0, 0, 0, 170]);
+            bar(0., f32::from(w.rest) / life, 75.5, 6., [150, 40, 32, 255]);
+            bar(0., f32::from(w.hp) / life, 75.5, 6., [112, 220, 190, 255]);
+            let wide = PLATES[w.fighter];
+            let tint = if w.hp > 0 { [190, 190, 194, 255] } else { [110, 110, 114, 255] };
+            let x = if right { 662. - wide * 0.8 } else { 58. };
+            self.image(&format!("plate{}", w.fighter), [0., 0., wide, 16.], [x, 85. + down, wide * 0.8, 12.8], tint);
+            return;
+        }
+        for (k, w) in f.bench[i].iter().enumerate() {
+            let at = 58. + 40. * k as f32;
+            let r = [if right { 684. - at } else { at }, 72. + down, 36., 28.8];
+            self.face(w.fighter, r, WHITE);
+            self.frame(r, 1., [200, 200, 204, 220]);
+        }
+    }
+    fn face(&mut self, fighter: usize, r: [f32; 4], tint: Color) {
+        match FACES.get(fighter) {
+            Some(&(cell, left)) => {
+                let (u, v) = (80. * (cell % 3) as f32 + left, 48. * (cell / 3 % 2) as f32);
+                self.image(&format!("chr{}", cell / 6), [u, v, u + 60., v + 48.], r, tint);
+            }
+            None => {
+                let at = self.rect(r);
+                self.out.push(Draw::Image { texture: GENRA, at, from: [0., 0., 1., 1.], tint });
+            }
+        }
+    }
+    /// After a team battle: who fought, who is out, and whom each side has beaten.
+    fn teams(&mut self, g: &Session, f: &Fight) {
+        let Some(won) = f.champion() else { return };
+        self.band(0., 480., [0, 0, 0, 150]);
+        for (part, x) in [([0., 0., 256., 14.], 187.), ([0., 14., 88., 28.], 443.)] {
+            self.put("team0", part, x, 60., WHITE);
+        }
+        for side in 0..2 {
+            let y = 130. + 130. * side as f32;
+            let beaten = usize::from(f.wins[side]);
+            let out = usize::from(f.wins[1 - side]);
+            let (x, piece) = if !f.alone() {
+                (60., if side == 0 { [6., 66., 160., 95.] } else { [6., 66., 128., 95.] })
+            } else {
+                (60., if won == 0 { [6., 2., 166., 31.] } else { [6., 34., 188., 63.] })
+            };
+            if !f.alone() {
+                self.put("team4", piece, x, y, WHITE);
+                if side == 1 {
+                    self.put("team4", [174., 66., 206., 95.], x + 126., y, WHITE);
+                }
+                if won == side {
+                    self.put("team5", [4., 4., 104., 32.], x + 170., y, WHITE);
+                }
+            } else if side == 0 {
+                self.put("team4", piece, x, y, WHITE);
+            }
+            for k in 0..beaten {
+                self.put("team4", [66., 95., 92., 122.], 640. - 28. * k as f32, y, WHITE);
+            }
+            let members = g.picks.iter().skip(side).step_by(2).take(g.online.size);
+            for (k, p) in members.enumerate() {
+                let r = [60. + 122. * k as f32, y + 36., 80., 64.];
+                self.face(p.id, r, if k < out { [90, 90, 94, 255] } else { WHITE });
+                self.frame(r, 1.5, if k < out { [90, 90, 94, 255] } else { [220, 220, 226, 255] });
+            }
+        }
+        self.info("[Start]  Goes on");
     }
     /// Among more than two: who is who, over their heads.
     fn names(&mut self, f: &Fight) {
@@ -768,8 +905,10 @@ impl Screen<'_> {
                     }
                 }
             }
+            // (after the winner's words)
+            Phase::Result(200..) if f.mode == Mode::Team && f.finished() => self.teams(g, f),
             Phase::Result(_) => {
-                let alone = f.mode == Mode::Solo || f.mode.ladder();
+                let alone = f.alone();
                 self.word(
                     372.,
                     1.,
@@ -807,7 +946,11 @@ impl Screen<'_> {
         for (i, p) in f.players.iter().enumerate() {
             let x = |wide: f32| if i % 2 == 0 { 58. } else { 662. - wide };
             // (below the bars, one under the other)
-            let down = if f.players.len() > 2 { 46. + 54. * (i / 2) as f32 } else { 0. };
+            let down = match f.players.len() {
+                2 if f.mode.bench() => 22.,
+                2 => 0.,
+                _ => 46. + 54. * (i / 2) as f32,
+            };
             if p.combo > 1 {
                 let n = usize::from(p.combo.min(99));
                 let mut at = x(146.);
@@ -845,6 +988,7 @@ impl Screen<'_> {
                 ("Ahead, ahead", "Dash"),
                 ("Up or down, tapped", "Sidestep"),
                 ("Up, held", "Jump"),
+                ("[P] [K] [F] together", "Tag Battle: the partner"),
             ];
             for (i, (key, what)) in rows.into_iter().enumerate() {
                 let y = 140. + 30. * i as f32;
@@ -930,6 +1074,8 @@ pub fn draw(data: &Catalog, g: &Session, [w, h]: [f32; 2]) -> Vec<Draw> {
         Page::Select(side) => s.select(g, side),
         Page::Stage => s.stage(g),
         Page::Gallery => s.gallery(g),
+        Page::Theater => s.theater(g),
+        Page::Movie(..) => s.movie(g),
         Page::Battle => s.battle(g),
         Page::Clear => s.clear(g),
     }
