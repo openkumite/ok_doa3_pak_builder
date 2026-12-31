@@ -267,7 +267,7 @@ dependencies = [
 
 [[package]]
 name = "doa3_pak"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -558,7 +558,7 @@ dependencies = [
 [[package]]
 name = "kumite_assets"
 version = "0.13.0"
-source = "git+https://github.com/openkumite/openkumite?branch=main#35a9d9c64299c5f57b7331555f24735b9076575c"
+source = "git+https://github.com/openkumite/openkumite?branch=main#7c402eeb9c94181bd884435bfa5b33a155d7dd11"
 dependencies = [
  "bytemuck",
  "glam",
@@ -573,7 +573,7 @@ dependencies = [
 [[package]]
 name = "kumite_pak"
 version = "0.13.0"
-source = "git+https://github.com/openkumite/openkumite?branch=main#35a9d9c64299c5f57b7331555f24735b9076575c"
+source = "git+https://github.com/openkumite/openkumite?branch=main#7c402eeb9c94181bd884435bfa5b33a155d7dd11"
 dependencies = [
  "anyhow",
  "serde",
@@ -584,7 +584,7 @@ dependencies = [
 [[package]]
 name = "kumite_sdk"
 version = "0.13.0"
-source = "git+https://github.com/openkumite/openkumite?branch=main#35a9d9c64299c5f57b7331555f24735b9076575c"
+source = "git+https://github.com/openkumite/openkumite?branch=main#7c402eeb9c94181bd884435bfa5b33a155d7dd11"
 dependencies = [
  "bytemuck",
  "glam",
@@ -596,7 +596,7 @@ dependencies = [
 [[package]]
 name = "kumite_view"
 version = "0.13.0"
-source = "git+https://github.com/openkumite/openkumite?branch=main#35a9d9c64299c5f57b7331555f24735b9076575c"
+source = "git+https://github.com/openkumite/openkumite?branch=main#7c402eeb9c94181bd884435bfa5b33a155d7dd11"
 dependencies = [
  "bytemuck",
  "glam",
@@ -763,7 +763,7 @@ dependencies = [
 
 [[package]]
 name = "ok_doa3_pak_builder"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "kumite_pak",

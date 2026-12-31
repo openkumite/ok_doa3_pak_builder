@@ -9,6 +9,7 @@ use crate::{
     fight::{Fx, PUFFS, Puff, SHAKE},
     glb::{Extra, Info},
     read,
+    seen::{self, Bounds, Seen},
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use glam::{Mat3, Mat4, Vec2, Vec3, Vec3Swizzles, Vec4};
@@ -166,7 +167,7 @@ pub struct Part {
     /// It is sent each frame, but only for where it is seen from.
     stays: bool,
     /// The opacity of its vertices when a node of it fades.
-    alpha: Vec<f32>,
+    pub(crate) alpha: Vec<f32>,
     /// Its picture is what is around, as the surface mirrors it.
     pub mirrors: bool,
     /// Which of `Model::things` it is of.
@@ -175,6 +176,8 @@ pub struct Part {
     pub over: Vec<[f32; 3]>,
     /// How far it stands out: cloth has its two sides in the same place, each seen from its own alone on the disc.
     pub out: f32,
+    /// Around each of its `groups` before they move, or around all of a part that stays. Empty: it is always drawn.
+    bounds: Vec<Option<Bounds>>,
 }
 
 /// From where the parts are seen, and their light.
@@ -217,6 +220,54 @@ impl Sight {
 }
 
 impl Part {
+    /// One without a triangle that is otherwise the same.
+    pub(crate) fn like(&self) -> Self {
+        Self {
+            vertices: vec![],
+            source: vec![],
+            indices: vec![],
+            groups: vec![],
+            alpha: vec![],
+            over: vec![],
+            bounds: vec![],
+            ..*self
+        }
+    }
+    pub(crate) fn moves(&self) -> bool {
+        self.moves
+    }
+    /// Notes how much room it takes, so that it can be left out.
+    fn measure(&mut self, m: &ModelData) {
+        if self.skin.is_some() {
+            return;
+        }
+        self.bounds = if self.moves && !self.stays {
+            let mut from = 0;
+            let of = |&(to, ..): &(usize, usize, Mat4)| {
+                let own = &self.source[std::mem::replace(&mut from, to)..to];
+                seen::around(own.iter().map(|&i| m.vertices[i].pos.into()))
+            };
+            self.groups.iter().map(of).collect()
+        } else {
+            vec![seen::around(self.vertices.iter().map(|v| v.pos.into()))]
+        };
+    }
+    /// Whether some of it may be in the picture.
+    fn shows(&self, globals: &[Mat4], faint: &[f32], seen: &Seen) -> bool {
+        if self.bounds.is_empty() {
+            return true;
+        }
+        if !self.moves || self.stays {
+            return self.bounds.iter().flatten().any(|b| seen.has(*b));
+        }
+        self.groups.iter().zip(&self.bounds).any(|(&(_, node, local), b)| {
+            // (what has faded away is nowhere)
+            let gone = !self.alpha.is_empty() && faint.get(node) == Some(&0.);
+            let b = b.filter(|_| !gone).and_then(|b| seen::carried(b, &(globals[node] * local)));
+            b.is_some_and(|b| seen.has(b))
+        })
+    }
+
     pub fn pose(
         &mut self,
         m: &ModelData,
@@ -378,6 +429,14 @@ impl Model {
     fn load(file: &str, slot: usize, polish: Option<(f32, f32)>, floor: Option<f32>) -> Result<Self> {
         let mut this = Self::on(file, &read(file)?, slot != 0, polish, floor)?;
         let base = slot as u32 * PER_SLOT;
+        if slot == 0 {
+            this.parts = std::mem::take(&mut this.parts).into_iter().flat_map(seen::pieces).collect();
+            ensure!(this.parts.len() < FAINT as usize, "{file} has too many pieces");
+            for (i, q) in this.parts.iter_mut().enumerate() {
+                q.id = i as u32;
+                q.measure(&this.data);
+            }
+        }
         for (i, (size, rgba)) in this.pictures.drain(..).enumerate() {
             let filter = if i == 0 { Filter::Sharp } else { Filter::Smooth };
             ensure!(scene::material(base + i as u32, size, filter, &rgba), "Cannot load a picture of {file}");
@@ -671,6 +730,7 @@ impl Model {
                     mirrors: true,
                     thing: None,
                     out,
+                    bounds: vec![],
                 });
             }
             if let Some(n) = with {
@@ -704,6 +764,7 @@ impl Model {
                 thing,
                 over: vec![],
                 out,
+                bounds: vec![],
             });
         }
         for mut q in sheens {
@@ -725,10 +786,13 @@ impl Model {
     }
 
     /// The meshes to draw after everybody: what is seen through.
-    fn move_parts(&mut self, globals: &[Mat4], s: &mut Scene, sight: &Sight) -> Result<Vec<u32>> {
+    fn move_parts(&mut self, globals: &[Mat4], s: &mut Scene, sight: &Sight, seen: &Seen) -> Result<Vec<u32>> {
         let mut clear = vec![];
         let palettes = self.palettes(globals);
         for p in &mut self.parts {
+            if !p.shows(globals, &self.faint, seen) {
+                continue;
+            }
             p.pose(&self.data, globals, &palettes, &self.faint, s.tick as f32 / 60., sight)?;
             ensure!(p.source.is_empty() || scene::mesh_move(p.id, &p.vertices), "Cannot move a mesh of {}", self.file);
             let seen = p.thing.map_or(1., |i| self.things[i].seen);
@@ -772,13 +836,13 @@ impl Model {
         let globals = self.stand(&bones, s.tick, floor);
         let sight = Sight { between: (between != [f32::MIN, f32::MAX]).then_some(between), ..Sight::of(s, true) };
         // (its sheen before what the arena has of glass and mist)
-        let sheen = self.move_parts(&globals, s, &sight)?;
+        let sheen = self.move_parts(&globals, s, &sight, &Seen::default())?;
         s.meshes.extend(sheen);
         Ok(())
     }
 
     /// `who` is not to be hidden by something slim.
-    fn arena(&mut self, s: &mut Scene, who: &[Vec3]) -> Result<Vec<u32>> {
+    fn arena(&mut self, s: &mut Scene, who: &[Vec3], seen: &Seen) -> Result<Vec<u32>> {
         let eye = Vec3::from(s.eye);
         for t in &mut self.things {
             let hides = who.iter().any(|p| {
@@ -791,7 +855,7 @@ impl Model {
             t.seen = (t.seen + if hides { -FADES } else { FADES }).clamp(HARDLY, 1.);
         }
         let globals = self.around(s.tick, s.eye.into(), s.target.into());
-        self.move_parts(&globals, s, &Sight::of(s, false))
+        self.move_parts(&globals, s, &Sight::of(s, false), seen)
     }
     /// Where an arena's nodes are, seen from `eye`; and how much of each is seen.
     pub fn around(&mut self, tick: u32, eye: Vec3, target: Vec3) -> Vec<Mat4> {
@@ -984,6 +1048,7 @@ pub fn rim(s: &mut Scene) {
 #[derive(Default)]
 pub(crate) struct View {
     slots: [Option<Model>; SLOTS],
+    seen: Seen,
 }
 impl View {
     fn model(&mut self, slot: usize, file: &str, polish: Option<(f32, f32)>) -> Result<&mut Model> {
@@ -1111,7 +1176,11 @@ impl View {
                 None if g.page == Page::Gallery => vec![stand],
                 None => vec![],
             };
-            let mut clear = self.model_on(0, &arena.file, polish, Some(arena.floor.high))?.arena(&mut s, &who)?;
+            let mut seen = std::mem::take(&mut self.seen);
+            seen.look(&s, aspect);
+            let arena = self.model_on(0, &arena.file, polish, Some(arena.floor.high))?;
+            let mut clear = arena.arena(&mut s, &who, &seen)?;
+            self.seen = seen;
             s.meshes.extend(fighters);
             puffs(&mut s, g.game.as_ref().map_or(&[], |f| &f.puffs), &mut clear);
             s.meshes.extend(clear);
@@ -1119,6 +1188,70 @@ impl View {
         scene::show(Some(s.clone()));
         Ok(s)
     }
+}
+
+/// What is left out of a picture of an arena is nowhere in it, from all around the start.
+#[cfg(test)]
+pub(crate) fn left_out(app: &mut crate::Player) -> Result<()> {
+    use glam::camera::rh::{proj::directx::perspective, view::look_at_mat4};
+    const ASPECT: f32 = 1.6;
+    app.session.go(Page::Battle);
+    let mut left = 0;
+    for i in 0..app.data.arenas.len() {
+        app.session.arena = i;
+        app.view.draw(&app.data, &app.session, ASPECT)?;
+        let a = &app.data.arenas[i];
+        let start = Vec3::new(a.floor.start[0], a.floor.high, a.floor.start[1]);
+        let mirror = POLISHED.iter().any(|p| p.0 == a.id).then_some(start.y);
+        let m = app.view.slots[0].as_mut().context("no arena")?;
+        for k in 0..16u32 {
+            let turn = k as f32 * 0.393;
+            let mut s = Scene::new([0.; 3], [0.; 3], 0.62);
+            let high = if k % 3 == 0 { 0.3 } else { 1.5 };
+            (s.tick, s.mirror) = (k * 77, mirror);
+            (s.eye, s.target) =
+                ((start + Vec3::new(4.5 * turn.sin(), high, 4.5 * turn.cos())).into(), (start + Vec3::Y).into());
+            let mut seen = Seen::default();
+            seen.look(&s, ASPECT);
+            seen.look(&s, ASPECT);
+            let globals = m.around(s.tick, s.eye.into(), s.target.into());
+            let sight = Sight::of(&s, false);
+            let view = perspective(s.fov, ASPECT, 0.08, 30000.) * look_at_mat4(s.eye.into(), s.target.into(), Vec3::Y);
+            let inside = |p: Vec3| {
+                let c = view * p.extend(1.);
+                c.w > 0.08 && c.x.abs() < c.w && c.y.abs() < c.w
+            };
+            for p in &mut m.parts {
+                if p.shows(&globals, &m.faint, &seen) {
+                    continue;
+                }
+                left += 1;
+                p.pose(&m.data, &globals, &[], &m.faint, s.tick as f32 / 60., &sight)?;
+                let ends =
+                    if p.moves && !p.stays { p.groups.iter().map(|g| g.0).collect() } else { vec![p.vertices.len()] };
+                let mut from = 0;
+                for to in ends {
+                    let own = &p.vertices[std::mem::replace(&mut from, to)..to];
+                    let at = |v: &Vertex| Vec3::from(v.pos);
+                    // (shrunk to a point it is not seen)
+                    if own.iter().all(|v| at(v).distance(at(&own[0])) < 1e-3) {
+                        continue;
+                    }
+                    for v in own.iter().filter(|v| v.color[3] > 0.) {
+                        let over = mirror.map(|y| at(v).with_y(2. * y - v.pos[1]));
+                        ensure!(
+                            !inside(at(v)) && !over.is_some_and(inside),
+                            "{}: part {} is seen from {k}",
+                            a.id,
+                            p.id
+                        );
+                    }
+                }
+            }
+        }
+    }
+    ensure!(left > 1000, "only {left} left out");
+    Ok(())
 }
 
 #[cfg(test)]

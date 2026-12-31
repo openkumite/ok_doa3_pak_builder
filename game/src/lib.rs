@@ -9,6 +9,7 @@ mod four;
 mod glb;
 pub mod ground;
 mod online;
+mod seen;
 mod ui;
 pub mod view;
 
@@ -696,6 +697,7 @@ impl Player {
         let mut data = Catalog::load()?;
         view::pictures(&mut data)?;
         sdk::touch_pad(touch_buttons());
+        sdk::one_pass();
         // (the menus have no places for fingers: without the pad nobody gets past the title on a touch screen)
         sdk::touch_menu(false);
         let mut session = Session::default();
