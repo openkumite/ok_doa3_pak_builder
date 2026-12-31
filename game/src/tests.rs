@@ -69,7 +69,17 @@ fn close_to_walls(data: &Catalog) -> Result<()> {
                 for _ in 0..240 {
                     let (at, mid) = (at.to_vec(), (at[0] + at[1]) * 0.5);
                     c.follow(
-                        &Shot { at, mid, line, floor: arena.floor.high, top: 1.7, turn: 0., zoom: 1., high: 0. },
+                        &Shot {
+                            at,
+                            mid,
+                            line,
+                            floor: arena.floor.high,
+                            low: 0.,
+                            top: 1.7,
+                            turn: 0.,
+                            zoom: 1.,
+                            high: 0.,
+                        },
                         Some(&g),
                     );
                     if c.swap() {

@@ -1633,13 +1633,17 @@ impl Fight {
         let mid = (self.players[a].pos + self.players[b].pos) * 0.5;
         let floor = ground.map_or(0., |g| g.height(mid));
         let head = |p: &Player| p.bones(all)[1].1.y;
+        // (who is upside down has the head lowest)
+        let low = |p: &Player| p.bones(all).iter().map(|b| b.1.y).fold(f32::MAX, f32::min) - 0.1;
+        let high = |p: &Player| p.bones(all).iter().map(|b| b.1.y).fold(f32::MIN, f32::max) + 0.1;
         let mut s = Shot {
             mid,
             at: shown.iter().map(|p| p.pos).collect(),
             line: self.line,
             floor,
+            low: shown.iter().map(|p| low(p) - floor).fold(f32::MAX, f32::min).max(0.),
             // (who leaps down comes into the picture from above)
-            top: shown.iter().map(|p| if p.action == common::LEAP { 0. } else { head(p) - floor }).fold(1.7, f32::max),
+            top: shown.iter().map(|p| if p.action == common::LEAP { 0. } else { high(p) - floor }).fold(1.7, f32::max),
             turn: 0.,
             zoom: 1.,
             high: 0.,

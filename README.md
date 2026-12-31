@@ -16,7 +16,7 @@ It takes about 1 GB; without the music (`--help` tells how to leave it out), abo
 
 ## The game
 
-An alpha: a game of its own with the disc's moves, not a port of DOA3's engine. All 18 fighters with their 68 costumes, 26
+An alpha: a game of its own with the disc's moves, not a port of DOA3's engine. All 18 fighters with their 67 costumes, 26
 arenas (a blow over an edge leads down to the next), the disc's music and sounds.
 
 The menus are DOA3's own, with the disc's pictures at its places: title, mode, character and stage select, the bars and

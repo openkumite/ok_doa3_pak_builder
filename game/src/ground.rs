@@ -1,5 +1,5 @@
 //! The floor and the walls of an arena, and where a fight starts: the disc's own.
-use crate::Floor;
+use crate::{Blind, Floor};
 use anyhow::{Context, Result, ensure};
 use glam::Vec2;
 use serde::Deserialize;
@@ -30,6 +30,8 @@ pub struct Ground {
     pub falls: Option<Falls>,
     /// So many ticks take one life here (0: none).
     pub drain: u32,
+    /// What hides the fighters from the camera, though it stops nobody.
+    pub blind: Option<(Blind, Vec<u8>)>,
 }
 #[derive(Clone, Deserialize)]
 pub struct Falls {
@@ -79,6 +81,7 @@ impl Ground {
             line: Vec2::from_angle(-f.turn * std::f32::consts::TAU),
             falls: None,
             drain: 0,
+            blind: None,
         })
     }
     /// With a line to fight along that the camera sees.
@@ -123,6 +126,23 @@ impl Ground {
     pub fn free(&self, a: Vec2, b: Vec2) -> f32 {
         self.walls.iter().filter_map(|w| cross(a, b, w.0[0], w.0[1])).fold(1., f32::min)
     }
+    /// The same for the camera: past walls and what is as good as one. What `a` is next to does not count.
+    pub fn sees(&self, a: Vec2, b: Vec2) -> f32 {
+        const NEXT: f32 = 0.3;
+        let free = self.free(a, b);
+        let Some((map, bits)) = &self.blind else { return free };
+        let far = a.distance(b);
+        let steps = (far * free / (map.step * 0.7)).ceil() as usize;
+        (0..=steps)
+            .map(|i| (i as f32 * map.step * 0.7 / far.max(1e-3)).min(free))
+            .find(|part| {
+                let at = ((a.lerp(b, *part) - Vec2::from(map.min)) / map.step).floor();
+                let inside = at.min_element() >= 0. && at.max_element() < map.side as f32;
+                let n = if inside { at.x as usize * map.side + at.y as usize } else { usize::MAX };
+                part * far > NEXT && bits.get(n / 8).is_some_and(|b| b >> (n % 8) & 1 != 0)
+            })
+            .unwrap_or(free)
+    }
     /// Where one gets who wants to go from `from` to `to`: along the walls, never through one; and what stopped them.
     pub fn keep(&self, from: Vec2, to: Vec2) -> (Vec2, Option<Stop>) {
         let (mut p, mut stop) = (to, None);
@@ -161,6 +181,7 @@ mod tests {
             start: [0., 0.],
             high: 1.,
             turn: 0.25,
+            blind: None,
         };
         // 1 m up at the last x
         let g = Ground::new(
@@ -182,5 +203,13 @@ mod tests {
         assert!(stop.hard() && !stop.edge() && stop.out == Vec2::NEG_Y);
         assert!(g.keep(from, Vec2::new(1., 1.)).1.is_none());
         assert_eq!(g.free(from, Vec2::new(0., 4.)), 0.5);
+        // a machine from x = 2 on, seen from beside and from right next to it
+        let mut g = g;
+        let map = Blind { file: String::new(), min: [0., 0.], step: 1., side: 4 };
+        g.blind = Some((map, vec![0, 0xff]));
+        let far = g.sees(from, Vec2::new(4., 0.));
+        assert!((0.5..0.7).contains(&far), "{far}");
+        assert_eq!(g.sees(from, Vec2::new(-4., 0.)), 1.);
+        assert_eq!(g.sees(Vec2::new(2.1, 0.5), Vec2::new(1., 0.5)), 1.);
     }
 }

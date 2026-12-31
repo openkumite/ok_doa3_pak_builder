@@ -99,6 +99,9 @@ impl Arena {
     fn ground(&self) -> Result<std::sync::Arc<ground::Ground>> {
         let mut g = ground::Ground::open(&self.floor, &read(&self.floor.file)?)?;
         g.falls = self.falls.clone();
+        if let Some(b) = &self.floor.blind {
+            g.blind = Some((b.clone(), read(&b.file)?));
+        }
         g.drain = if self.id == "bos" { 60 } else { 0 };
         Ok(g.into())
     }
@@ -116,6 +119,17 @@ pub struct Floor {
     /// How high it is there.
     pub high: f32,
     turn: f32,
+    /// (paks from before it have none)
+    #[serde(default)]
+    blind: Option<Blind>,
+}
+/// Where one cannot see through over the floor: square cells, `side` each way from the corner `min`, a bit for each.
+#[derive(Clone, Deserialize)]
+pub struct Blind {
+    file: String,
+    min: [f32; 2],
+    step: f32,
+    side: usize,
 }
 fn read(file: &str) -> Result<Vec<u8>> {
     sdk::file(&format!("assets/{file}")).with_context(|| format!("Missing {file}"))
