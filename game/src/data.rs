@@ -35,15 +35,19 @@ pub mod react {
     pub const COUNTER: usize = 3;
     pub const CROUCH: usize = 5;
     pub const AIR: usize = 10;
+    /// From here on a reaction is the attacker's own, and so is its motion.
+    pub const THEIRS: u16 = 0x42ab;
+    /// Below this they come in pairs, one for each side of the blow.
+    pub const PAIRS: u16 = 0x4176;
 }
 
 /// Motion, way to stand, state, attack.
 #[derive(Clone, Copy, Deserialize)]
 #[expect(dead_code, reason = "a place in the list")]
 pub struct Action(pub u16, u8, pub u8, pub u8);
-/// Motion, state, ticks (255: as long as the motion), launch (255: none).
+/// Motion, state, ticks (255: as long as the motion), launch (255: none), whether the side of the blow mirrors it.
 #[derive(Clone, Copy, Deserialize)]
-pub struct Reaction(pub u16, pub u8, pub u8, pub u8);
+pub struct Reaction(pub u16, pub u8, pub u8, pub u8, #[serde(default)] pub bool);
 #[derive(Deserialize)]
 pub struct Attack {
     pub reactions: Vec<u16>,
@@ -51,6 +55,9 @@ pub struct Attack {
     pub hold: i16,
     /// 1 high, 2 middle, 3 low.
     pub level: u8,
+    /// The side it comes from: 1 or 2; 0 neither.
+    #[serde(default)]
+    pub side: u8,
     pub damage: u16,
     /// The action that follows by itself when it hits.
     pub next: u16,
@@ -102,6 +109,9 @@ pub mod op {
     /// A step on the floor, a body.
     pub const FLOOR: [u16; 2] = [0x51, 0x52];
 }
+/// What a move plays where that is not just the motion of its number: from which frame on, which motion, and what is
+/// added to the frame.
+type Heads = HashMap<u16, Vec<(u16, u16, i32)>>;
 impl Script {
     /// The frames where `op` is, with its number.
     pub fn of(&self, op: u16) -> impl Iterator<Item = (u16, u16)> + '_ {
@@ -114,6 +124,8 @@ pub struct Common {
     motions: String,
     reactions: Vec<Reaction>,
     moves: HashMap<u16, Script>,
+    #[serde(default)]
+    heads: Heads,
     /// Angle (0x10000 a turn), metres a tick, which gravity.
     pub launches: Vec<(i32, f32, usize)>,
     /// What a tick takes from the speed up while rising and while falling, what it leaves of the speed ahead, and what
@@ -161,8 +173,10 @@ pub struct Fighter {
     /// Bones that hit, each with one of the spheres.
     pub parts: Vec<Vec<(usize, usize)>>,
     pub spheres: Vec<[f64; 4]>,
-    pub frames: Vec<[u16; 6]>,
+    frames: Vec<[u16; 6]>,
     moves: HashMap<u16, Script>,
+    #[serde(default)]
+    heads: Heads,
     #[serde(skip)]
     pub common: Arc<Common>,
     #[serde(skip)]
@@ -174,6 +188,7 @@ impl Default for Common {
             motions: String::new(),
             reactions: vec![],
             moves: HashMap::new(),
+            heads: HashMap::new(),
             launches: vec![],
             gravities: vec![],
             own: OnceLock::new(),
@@ -286,14 +301,42 @@ impl Fighter {
         }
         a
     }
+    /// Of action `n`: its frame before the hit, then how many more of the hit, after it, ..
     pub fn frames(&self, n: u16) -> [u16; 6] {
-        self.frames.get(usize::from(n)).copied().unwrap_or_default()
+        let mut all = self.frames.get(usize::from(n)).copied().unwrap_or_default();
+        all[0] = all[0].saturating_add(self.begin(self.action(n).0));
+        all
+    }
+    fn head(&self, move_: u16) -> &[(u16, u16, i32)] {
+        let own = move_ < 0x2000 || move_ & PAIR != 0;
+        let heads = if own { &self.heads } else { &self.common.heads };
+        heads.get(&(move_ & 0x3ff)).map_or(&[], Vec::as_slice)
+    }
+    /// The frame move `n` starts with: some are the end of a longer motion.
+    pub fn begin(&self, n: u16) -> u16 {
+        self.head(n).first().map_or(0, |p| p.0.saturating_sub(1))
+    }
+    /// The motion and the frame of it that move `n` shows in `frame`.
+    fn shows(&self, n: u16, frame: u16) -> (u16, u16) {
+        let head = self.head(n);
+        let Some(&(_, motion, more)) = head.iter().rfind(|p| p.0 <= frame).or(head.first()) else { return (n, frame) };
+        let at = (i32::from(frame.max(self.begin(n))) + more).max(0) as u16;
+        // (with the partner's help it is one of that file)
+        let pair = if n & PAIR != 0 && motion < 0x400 { n & !0x3ff | motion } else { motion };
+        let there = |m: u16| self.file(m).get(m & 0x3ff).is_some();
+        if pair != motion && !there(pair) { (n, frame) } else { (pair, at) }
+    }
+    fn shown(&self, n: u16, frame: u16) -> (&Motions, Option<Arc<motion::Motion>>, u16) {
+        let (motion, at) = self.shows(n, frame);
+        let file = self.file(motion);
+        (file, file.get(motion & 0x3ff), at)
     }
     /// From which frame a string goes on after action `n`.
     pub fn opens(&self, n: u16) -> u16 {
         let script = self.script(self.action(n).0);
         let at = script.and_then(|s| s.2.iter().find(|o| op::OPEN.contains(&o[1])));
         let [start, active, _, more, ..] = self.frames(n);
+        let more = more.saturating_sub(self.begin(self.action(n).0));
         at.map_or(start + active + more, |o| o[0])
     }
     /// The frames of throw `n` its next part may begin in: there the two are as that one starts.
@@ -312,7 +355,7 @@ impl Fighter {
         if own { self.moves.get(&(motion & 0x3ff)) } else { self.common.moves.get(&(motion & 0x3ff)) }
     }
     pub fn has(&self, motion: u16) -> bool {
-        self.file(motion).get(motion & 0x3ff).is_some()
+        self.shown(motion, 0).1.is_some()
     }
     /// The motion of action `n` in throw `pair` with the partner.
     pub fn motion(&self, n: u16, pair: Option<usize>) -> u16 {
@@ -330,12 +373,14 @@ impl Fighter {
     pub fn can(&self, action: u16) -> bool {
         self.has(self.action(action).0)
     }
+    /// Until which frame move `motion` lasts.
     pub fn length(&self, motion: u16) -> u16 {
-        self.file(motion).get(motion & 0x3ff).map_or(1, |m| m.frames.clamp(1, 60_000) as u16)
+        let more = self.head(motion).last().map_or(0, |p| p.2);
+        self.shown(motion, u16::MAX).1.map_or(1, |m| (m.frames as i32 - more).clamp(1, 60_000) as u16)
     }
     pub(crate) fn sample(&self, motion: u16, frame: u16) -> [f64; motion::NUM_TRACKS] {
-        let file = self.file(motion);
-        let Some(m) = file.get(motion & 0x3ff) else { return [0.; motion::NUM_TRACKS] };
+        let (file, m, frame) = self.shown(motion, frame);
+        let Some(m) = m else { return [0.; motion::NUM_TRACKS] };
         m.sample(&file.bytes, usize::from(frame).min(m.frames.saturating_sub(1)))
     }
     /// Where the hips are in the motion's own space.
@@ -374,7 +419,9 @@ impl Fighter {
     /// Their motions for when they have won, mostly with a line of theirs. (the disc has one or two of each; no command
     /// leads to some)
     pub fn poses(&self) -> Vec<u16> {
-        (650..660).chain(690..699).filter(|&m| self.has(m)).collect()
+        // (some numbers only borrow another's)
+        let own = |&m: &u16| self.head(m).first().is_none_or(|p| p.1 == m) && self.has(m);
+        (650..660).chain(690..699).filter(own).collect()
     }
     pub fn first(&self, set: usize, s: u8) -> Option<u16> {
         let acts = self.sets.get(set)?.iter().filter_map(|c| crate::commands::action(c));

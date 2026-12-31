@@ -833,6 +833,7 @@ impl Model {
         this.parts.sort_by_key(|p| matches!(p.surface, Surface::Translucent | Surface::Additive));
         m.indices.clear();
         m.prims.clear();
+        m.clips.values_mut().for_each(share);
         Ok(this)
     }
 
@@ -936,8 +937,7 @@ impl Model {
         for name in ["moving", GOING] {
             let Some(clip) = self.data.clips.get(name) else { continue };
             let t = tick as f32 / 60. % clip.duration.max(1. / 60.);
-            for ch in &clip.channels {
-                let (a, b, f) = model::sample_index(&ch.times, t);
+            for (ch, (a, b, f)) in keys(clip, t) {
                 let f = if name == GOING { 0. } else { f };
                 let n = &mut nodes[ch.node];
                 match &ch.track {
@@ -952,8 +952,7 @@ impl Model {
             if let Some(clip) = self.data.clips.get(&k.to_string()) {
                 // (in the end they lie there)
                 let t = (age as f32 / 60.).min(clip.duration);
-                for ch in &clip.channels {
-                    let (a, b, f) = model::sample_index(&ch.times, t);
+                for (ch, (a, b, f)) in keys(clip, t) {
                     let n = &mut nodes[ch.node];
                     match &ch.track {
                         Track::T(v) => n.t = v[a].lerp(v[b], f),
@@ -990,6 +989,20 @@ impl Model {
         }
         globals
     }
+}
+
+/// Drops the times of channels that have the first one's: `keys` looks them up once. (the octagon's crowd has 12000)
+fn share(clip: &mut model::Clip) {
+    if let Some((first, rest)) = clip.channels.split_first_mut() {
+        rest.iter_mut().filter(|ch| ch.times == first.times).for_each(|ch| ch.times = vec![]);
+    }
+}
+/// The channels of `clip`, and between which of their keys `t` is and how far. (one without times has the first's)
+fn keys(clip: &model::Clip, t: f32) -> impl Iterator<Item = (&model::Channel, (usize, usize, f32))> {
+    let first = clip.channels.first().map_or((0, 0, 0.), |ch| model::sample_index(&ch.times, t));
+    clip.channels
+        .iter()
+        .map(move |ch| (ch, if ch.times.is_empty() { first } else { model::sample_index(&ch.times, t) }))
 }
 
 /// Whether a picture is bare skin: it is of skin's colors nearly everywhere, and even.
@@ -1418,6 +1431,19 @@ pub(crate) fn left_out(app: &mut crate::Player) -> Result<()> {
 mod tests {
     use super::*;
     use glam::Quat;
+
+    #[test]
+    fn shared_times_give_the_same_keys() {
+        let channel = |times: &[f32]| model::Channel { node: 0, times: times.to_vec(), track: Track::T(vec![]) };
+        let channels = [&[0., 0.5, 2.][..], &[0., 0.5, 2.], &[0., 1.], &[0., 0.5, 2.]].map(channel).into();
+        let mut clip = model::Clip { duration: 2., channels };
+        let times = [-1., 0., 0.3, 0.5, 1.7, 2., 9.];
+        let all = |clip: &model::Clip| times.map(|t| keys(clip, t).map(|k| k.1).collect::<Vec<_>>());
+        let was = all(&clip);
+        share(&mut clip);
+        assert_eq!(clip.channels.iter().filter(|c| c.times.is_empty()).count(), 2);
+        assert_eq!(all(&clip), was);
+    }
 
     #[test]
     fn a_palm_in_the_wind_stays() {
