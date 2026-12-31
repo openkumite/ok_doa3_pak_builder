@@ -238,6 +238,13 @@ impl Fighter {
         let [start, active, _, more, ..] = self.frames(n);
         at.map_or(start + active + more, |o| o[0])
     }
+    /// The frames of throw `n` its next part may begin in: there the two are as that one starts.
+    pub fn goes_on(&self, n: u16) -> std::ops::Range<u16> {
+        let [start, open, ..] = self.frames(n);
+        // (some motions stop just before)
+        let start = start.min(self.length(self.action(n).0).saturating_sub(1));
+        start..start + open.max(1)
+    }
     pub fn attack(&self, n: u16) -> Option<&Attack> {
         self.attacks.get(usize::from(self.action(n).3))
     }
