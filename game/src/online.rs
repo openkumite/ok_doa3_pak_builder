@@ -5,7 +5,7 @@ use kumite_sdk::{self as sdk, Input, Key, Room, button::*};
 
 const SAVE: &str = "online";
 pub const BATTLES: [&str; 3] = ["1 VS 1", "2 VS 2", "FREE FOR ALL"];
-pub const PLACES: [&str; 3] = ["THIS COMPUTER", "HOST ONLINE", "JOIN ONLINE"];
+pub const PLACES: [&str; 3] = ["THIS DEVICE", "HOST ONLINE", "JOIN ONLINE"];
 /// The page's rows: the battle, where, how many people, the room's code, the server, start.
 pub const ROWS: usize = 6;
 pub const CODE: usize = 3;

@@ -344,7 +344,6 @@ impl Session {
         }
         sdk::duck(false);
         sdk::release_keys();
-        sdk::touch_menu(page != Page::Battle);
     }
     /// The arena one sees.
     fn place(&self, data: &Catalog) -> usize {
@@ -697,6 +696,8 @@ impl Player {
         let mut data = Catalog::load()?;
         view::pictures(&mut data)?;
         sdk::touch_pad(touch_buttons());
+        // (the menus have no places for fingers: without the pad nobody gets past the title on a touch screen)
+        sdk::touch_menu(false);
         let mut session = Session::default();
         session.go(Page::Title);
         session.music(&data);

@@ -306,6 +306,14 @@ pub struct Thing {
     radius: f32,
     seen: f32,
 }
+/// Whether a node only stirs around its place.
+fn sways(n: &model::Node, track: &Track) -> bool {
+    match track {
+        Track::T(v) => v.iter().all(|t| t.distance(n.t) < 0.4),
+        Track::R(v) => v.iter().all(|r| r.angle_between(n.r) < 0.15),
+        Track::S(v) => v.iter().all(|s| s.distance(n.s) < 0.15),
+    }
+}
 /// How thick the triangles of `ix` are where fighters are, between the heights `band`: the middle and the radius.
 fn slim(vertices: &[Vec3], ix: &[u32], band: [f32; 2]) -> Option<(Vec2, f32)> {
     let (mut low, mut high) = (Vec2::MAX, Vec2::MIN);
@@ -452,8 +460,11 @@ impl Model {
         this.order.sort_by_key(|&i| depth(i));
         let rest = model::rest_globals(&m.nodes);
         let mut animated = vec![actor; m.nodes.len()];
+        // (a palm in the wind stays where it is)
+        let mut roams = animated.clone();
         for ch in m.clips.get("moving").iter().flat_map(|c| &c.channels) {
             animated[ch.node] = true;
+            roams[ch.node] |= !sways(&m.nodes[ch.node], &ch.track);
         }
         // points are little pictures: a spark alone looks at the eye, of the many snowflakes every fourth is enough
         for p in m.prims.iter_mut().filter(|p| info.points(p.node as usize)) {
@@ -508,7 +519,7 @@ impl Model {
             }
             clip.channels.retain(|ch| !left[ch.node]);
             for ch in &clip.channels {
-                animated[ch.node] = true;
+                (animated[ch.node], roams[ch.node]) = (true, true);
             }
         }
         for i in (0..m.nodes.len()).filter(|&i| !actor && !left[i]) {
@@ -517,7 +528,7 @@ impl Model {
             let spark = spark.filter(|_| size[i] == 2);
             let e = info.extra(i).map(|e| Extra { face: e.face.or(spark.as_ref().and(Some(true))), ..e }).or(spark);
             if let Some(e) = e {
-                animated[i] = true;
+                (animated[i], roams[i]) = (true, true);
                 this.extras.push((i, e));
             }
         }
@@ -535,7 +546,7 @@ impl Model {
                         .context("bad triangle list")?,
                 );
             }
-            let Some(floor) = floor.filter(|_| ix.len() >= 3 && !animated[i] && !left[i]) else { continue };
+            let Some(floor) = floor.filter(|_| ix.len() >= 3 && !roams[i] && !left[i]) else { continue };
             let top = ix.iter().map(|&i| places[i as usize].y).fold(f32::MIN, f32::max);
             if let Some((at, radius)) = slim(&places, &ix, [floor + 0.4, floor + 2.]).filter(|_| top > floor + 1.) {
                 *to = Some(this.things.len());
@@ -1107,5 +1118,21 @@ impl View {
         }
         scene::show(Some(s.clone()));
         Ok(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::Quat;
+
+    #[test]
+    fn a_palm_in_the_wind_stays() {
+        let palm = model::Node { name: "palm".into(), parent: None, t: Vec3::X, r: Quat::IDENTITY, s: Vec3::ONE };
+        assert!(sways(&palm, &Track::T(vec![Vec3::X, Vec3::new(1.2, 0., 0.)])));
+        assert!(sways(&palm, &Track::R(vec![Quat::from_rotation_z(0.05)])));
+        // a bird, and a wheel
+        assert!(!sways(&palm, &Track::T(vec![Vec3::X, Vec3::new(1., 0., 3.)])));
+        assert!(!sways(&palm, &Track::R(vec![Quat::from_rotation_z(1.5)])));
     }
 }
