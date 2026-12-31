@@ -12,7 +12,7 @@ pub const GAME: Game = Game {
     id: pack::KIND,
     name: "Dead or Alive 3",
     version: env!("CARGO_PKG_VERSION"),
-    data: 1,
+    data: 2,
     stage: Some("ALPHA"),
     inputs: &[Input {
         id: pack::KIND,
