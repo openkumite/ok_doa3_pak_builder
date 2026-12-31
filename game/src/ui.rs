@@ -773,13 +773,13 @@ impl Screen<'_> {
                 self.word(
                     372.,
                     1.,
-                    match f.winner() {
+                    match f.best() {
                         None => "DRAW",
                         Some(1) if alone && f.finished() => "YOU LOSE",
                         _ => "WINNER",
                     },
                 );
-                if f.finished() && f.mode.ladder() && f.mode != Mode::Survival && f.winner() == Some(1) {
+                if f.finished() && f.mode.ladder() && f.mode != Mode::Survival && f.champion() != Some(0) {
                     let ask = self.keys("CONTINUE ?     [Start]  Yes     [Back]  No");
                     self.text([360., 415.], 0.5, 1., WHITE, &ask);
                 }

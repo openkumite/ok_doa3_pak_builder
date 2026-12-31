@@ -225,7 +225,7 @@ struct Session {
     time: u32,
     /// The same, but nothing sets it back.
     age: u32,
-    /// The fighters and the arena from before the demo.
+    /// The fighters and the arena as they were chosen: a fight changes them (equal costumes, a ladder, the demo).
     chosen: Option<([Pick; 4], usize)>,
     clip: u16,
     paused: bool,
@@ -314,6 +314,11 @@ impl Session {
     fn go(&mut self, page: Page) {
         self.page = page;
         self.time = 0;
+        if !matches!(page, Page::Battle | Page::Clear)
+            && let Some(own) = self.chosen.take()
+        {
+            (self.picks, self.arena) = own;
+        }
         self.below = None;
         self.paused = false;
         if matches!(page, Page::Party | Page::Menu | Page::Title) {
@@ -395,6 +400,7 @@ impl Session {
         self.track = Some(name);
     }
     fn start(&mut self, data: &Catalog, mode: Mode) {
+        self.chosen.get_or_insert((self.picks, self.arena));
         if mode.ladder() {
             // everybody else in turn, Genra at the end
             let (hero, boss) = (self.picks[0].id, if self.picks[0].id == 17 { 9 } else { 17 });
@@ -456,10 +462,6 @@ impl Session {
             }
             match event {
                 Event::Leave => {
-                    // (what the demo showed is nobody's choice)
-                    if let Some(own) = self.chosen.take() {
-                        (self.picks, self.arena) = own;
-                    }
                     let page = match f.mode {
                         Mode::Demo => Page::Title,
                         _ if self.online.open => Page::Party,
@@ -469,7 +471,7 @@ impl Session {
                 }
                 Event::Select => self.go(Page::Select(0)),
                 Event::Continue => {
-                    let (mode, won) = (f.mode, f.winner() == Some(0));
+                    let (mode, won) = (f.mode, f.champion() == Some(0));
                     if mode.ladder() && won {
                         self.bout += 1;
                     }

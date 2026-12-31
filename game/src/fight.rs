@@ -986,6 +986,27 @@ impl Fight {
         let most = life.into_iter().max()?;
         life.iter().position(|&l| l == most).filter(|_| life.iter().filter(|&&l| l == most).count() == 1)
     }
+    /// Who won the match, once it is over: the most rounds. None: a drawn match.
+    pub fn champion(&self) -> Option<usize> {
+        let most = self.wins.into_iter().max()?;
+        let mut best = (0..4).filter(|&t| self.wins[t] == most);
+        best.next().filter(|_| best.next().is_none())
+    }
+    /// Who the last words are about: of the round, or of the match.
+    pub fn best(&self) -> Option<usize> {
+        if self.finished() { self.champion() } else { self.winner() }
+    }
+    /// The round counts for whoever has the most life left; a drawn one for each of them, or it could go on for ever.
+    pub(crate) fn score(&mut self) {
+        let mut life = [0; 4];
+        self.players.iter().for_each(|p| life[p.team] += p.hp);
+        let most = life.into_iter().max().unwrap_or(0);
+        for t in 0..4 {
+            if life[t] == most && self.players.iter().any(|p| p.team == t) {
+                self.wins[t] += 1;
+            }
+        }
+    }
     /// How many teams still stand.
     pub fn left(&self) -> usize {
         (0..4).filter(|&t| self.players.iter().any(|p| p.team == t && p.hp > 0)).count()
@@ -1093,8 +1114,25 @@ impl Fight {
                 self.players[i].start(all, n);
                 self.ready(i);
             }
+        } else if b.doing == Down {
+            // the attacks on one who lies, before they are up
+            let often = [10, 25, 45][usize::from(self.rules.skill.min(2))];
+            let list: Vec<u16> = (20..27)
+                .filter_map(|s| f.sets.get(s))
+                .flatten()
+                .filter_map(|c| commands::action(c))
+                .filter(|&n| f.action(n).2 == state::STOMP && f.can(n))
+                .collect();
+            if !stunned
+                && b.lie < 40
+                && gap < STAMP
+                && r >= 100 - often
+                && let Some(&n) = list.get(self.random(list.len()))
+            {
+                self.players[i].start(all, n);
+                self.ready(i);
+            }
         } else if !attacked && !stunned && (gap < 1.6 || (gap < 2.4 && r > 80)) && r >= 35 {
-            let down = b.doing == Down;
             let sets: &[usize] = if r > 90 && gap < REACH { &[22] } else { &[20, 21, 21, 20, 23, 24] };
             let set = sets[self.random(sets.len())];
             let list: Vec<u16> = f
@@ -1115,7 +1153,7 @@ impl Fight {
                     _ => vec![],
                 })
                 .collect();
-            if !down && let Some(&n) = list.get(self.random(list.len())) {
+            if let Some(&n) = list.get(self.random(list.len())) {
                 self.players[i].start(all, n);
                 self.ready(i);
             }
@@ -1831,9 +1869,9 @@ impl Fight {
                 }
                 let left = self.left();
                 let alone = self.mode == Mode::Solo || self.mode.ladder();
-                match (n, self.winner()) {
+                match (n, self.best()) {
                     (0, _) => self.cues.push(Cue::Line([line::DOUBLE, line::KO, line::TIME][left.min(2)])),
-                    (90, None) if left > 1 => self.cues.push(Cue::Line(line::DRAW)),
+                    (90, None) if left > 1 || self.finished() => self.cues.push(Cue::Line(line::DRAW)),
                     (90, Some(1)) if alone && self.finished() => self.cues.push(Cue::Line(line::LOSE)),
                     (90, Some(_)) if self.finished() => self.cues.push(Cue::Line(line::WINNER)),
                     _ => {}
@@ -1917,8 +1955,8 @@ impl Fight {
             self.time = self.time.saturating_sub(1);
             if self.over() || self.left() < 2 {
                 self.phase = Phase::Result(0);
+                self.score();
                 if let Some(i) = self.winner() {
-                    self.wins[i] += 1;
                     return Event::Finish(i);
                 }
             }
