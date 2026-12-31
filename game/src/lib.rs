@@ -54,7 +54,7 @@ const STAGES: [Stage; 16] = [
     (5, [0, 0, 0], &["bea"]),
     (5, [0, 1, 0], &["be2"]),
     (6, [0, 1, 1], &["wod"]),
-    (7, [0, 0, 2], &["jcs", "jc2", "jc3"]),
+    (7, [0, 0, 2], &["jcs", "jc2", "jc3", "jc32"]),
     (8, [0, 0, 1], &["snw"]),
     (9, [4, 0, 0], &["oil"]),
     (10, [2, 0, 0], &["pan"]),
@@ -110,6 +110,10 @@ pub struct Arena {
     /// What is heard there by itself.
     #[serde(default)]
     sounds: Vec<ambience::Sound>,
+    /// What stands there by itself, and the model with the pieces it leaves.
+    #[serde(default)]
+    things: Vec<ground::Post>,
+    pub pieces: Option<String>,
 }
 /// Towards each light and its color, the strongest first; the fog's color and from where to where it thickens.
 #[derive(Deserialize)]
@@ -121,6 +125,7 @@ pub struct Lights {
 impl Arena {
     fn ground(&self) -> Result<std::sync::Arc<ground::Ground>> {
         let mut g = ground::Ground::open(&self.floor, &read(&self.floor.file)?)?;
+        g = g.with(&self.id, &self.things)?;
         g.falls = self.falls.clone();
         if let Some(b) = &self.floor.blind {
             g.blind = Some((b.clone(), read(&b.file)?));
@@ -271,6 +276,8 @@ struct Session {
     arena: usize,
     /// Where the fight has fallen to.
     below: Option<usize>,
+    /// Drawn for each fight: which of several arenas below it is.
+    lot: u32,
     bout: usize,
     /// Ticks of all the bouts so far.
     clock: u32,
@@ -336,6 +343,7 @@ impl Default for Session {
             part: 0,
             arena: 0,
             below: None,
+            lot: 0,
             bout: 0,
             clock: 0,
             game: None,
@@ -356,6 +364,19 @@ impl Default for Session {
 /// The disc's own settings (0x21B4C0): of the music, the effects, the voices.
 pub const VOLUMES: [f32; 3] = [0.8, 0.28, 0.21];
 
+/// Thing k of an arena is hit.
+fn crash(a: &Arena, k: usize) {
+    for (file, volume, _) in a.things.get(k).iter().flat_map(|t| &t.sounds) {
+        let path = format!("assets/{file}");
+        sdk::sound_file(sdk::SoundFile {
+            path: &path,
+            volume: volume * VOLUMES[1],
+            speed: 1.,
+            voice: None,
+            loop_at: None,
+        });
+    }
+}
 /// `who` the players' fighters are.
 fn cue(data: &Catalog, who: &[usize], cue: Cue) {
     // (who cries out is done with their last cry)
@@ -364,6 +385,7 @@ fn cue(data: &Catalog, who: &[usize], cue: Cue) {
         Cue::Common(id) => ("fight_se", id, VOLUMES[1], None),
         Cue::Speech(i, id) => ("line", id, VOLUMES[2], Some(i as u8)),
         Cue::Line(id) => ("line", id, VOLUMES[2], None),
+        Cue::Thing(_) => return,
     };
     let path = format!("assets/doa3/sounds/{bank}_{id:03}.flac");
     // the scripts name some that the banks leave empty
@@ -444,14 +466,20 @@ impl Session {
         let any = (self.time as usize + 7 * self.picks[0].id + self.arena * 5 + 1) % data.arenas.len();
         self.arena = self.part.checked_sub(first).and_then(|i| parts.get(i).copied()).unwrap_or(any);
     }
+    /// The arena one falls into from here.
+    fn next(&self, data: &Catalog) -> Result<Option<usize>> {
+        let Some(falls) = &data.arenas[self.place(data)].falls else { return Ok(None) };
+        let to = &falls.to[self.lot as usize % falls.to.len()];
+        data.arenas.iter().position(|a| a.id == *to).with_context(|| format!("no arena {to}")).map(Some)
+    }
     /// The fight goes on in the arena below.
     fn drop(&mut self, data: &Catalog) -> Result<()> {
-        let falls = data.arenas[self.place(data)].falls.as_ref().context("nothing below")?;
-        let to = &falls.to[self.time as usize % falls.to.len()];
-        let next = data.arenas.iter().position(|a| a.id == *to).with_context(|| format!("no arena {to}"))?;
+        let next = self.next(data)?.context("nothing below")?;
+        let damage = data.arenas[self.place(data)].falls.as_ref().map_or(0, |f| f.damage);
         self.below = Some(next);
+        self.lot = self.lot.rotate_right(5);
         if let Some(f) = &mut self.game {
-            f.land(&data.fighters, data.arenas[next].ground()?, falls.damage);
+            f.land(&data.fighters, data.arenas[next].ground()?, damage);
         }
         Ok(())
     }
@@ -522,6 +550,7 @@ impl Session {
         }
         // (over the net all computers need the same: how long this page has been open, not since when they are on)
         fight.seed ^= if self.online.open { self.time } else { sdk::random() as u32 };
+        self.lot = fight.seed;
         // (two people here share the keyboard)
         let people = fight.com[..fight.players.len()].iter().filter(|c| !**c).count();
         let share = people > 1 && mode != Mode::Practice && !self.online.open;
@@ -535,13 +564,17 @@ impl Session {
     }
     fn tick(&mut self, data: &Catalog, input: &Input) {
         self.age = self.age.wrapping_add(1);
+        let place = self.place(data);
         if let Some(f) = self.game.as_mut() {
             self.time = self.time.wrapping_add(1);
             let was = f.paused;
             let event = f.tick(&data.fighters, input);
             let who: Vec<_> = f.players.iter().map(|p| p.fighter).collect();
             for &c in &f.cues {
-                cue(data, &who, c);
+                match c {
+                    Cue::Thing(k) => crash(&data.arenas[place], k),
+                    _ => cue(data, &who, c),
+                }
             }
             if was != f.paused {
                 sdk::duck(f.paused);

@@ -85,6 +85,11 @@ impl Info {
         (face.is_some() || !alpha.is_empty()).then_some(Extra { face, ahead, alpha, rate })
     }
 
+    /// A number the converter noted at a node.
+    pub fn number(&self, node: usize, key: &str) -> Option<usize> {
+        self.nodes.get(node)?.extras[key].as_u64().map(|n| n as usize)
+    }
+
     /// What the converter noted at the node with the skeleton.
     pub fn garments(&self) -> &Value {
         self.nodes.iter().find(|n| n.skin.is_some()).map_or(&Value::Null, |n| &n.extras)

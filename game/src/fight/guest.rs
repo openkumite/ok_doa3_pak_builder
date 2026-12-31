@@ -296,7 +296,7 @@ impl Guest {
                 Cue::Voice(0, id) => self.calls.push((format!("{voice}_{id:03}"), LOUD[1])),
                 Cue::Speech(0, id) => self.calls.push((format!("line_{id:03}"), LOUD[1])),
                 // (the other's voice is of their own game)
-                Cue::Voice(..) | Cue::Speech(..) | Cue::Line(_) => {}
+                Cue::Voice(..) | Cue::Speech(..) | Cue::Line(_) | Cue::Thing(_) => {}
             }
         }
     }

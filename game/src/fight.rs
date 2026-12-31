@@ -8,8 +8,8 @@ pub mod guest;
 use crate::{
     camera::{Camera, Shot},
     commands::{self, AHEAD, BACK, DOWN, F, K, Now, P, Ring, UP, Way},
-    data::{Bones, Fighter, NONE, Reaction, Stomp, ground, op, react, state},
-    ground::{Ground, Stop},
+    data::{Bones, Fighter, NONE, Paired, Reaction, Stomp, Walled, ground, op, react, state},
+    ground::{DEBRIS, Ground, PANEL, Stop},
 };
 use glam::{Quat, Vec2, Vec3};
 use kumite_sdk::{Input, Key, button};
@@ -80,6 +80,16 @@ mod common {
     /// over an edge; and the end of a long fall.
     pub const WALL: [u16; 2] = [0x426b, 0x426c];
     pub const WALL_AIR: [u16; 2] = [0x427b, 0x427c];
+    /// Any wall near those who are hit on their feet: they stay up longer.
+    pub const LEAN: [u16; 2] = [0x426d, 0x426e];
+    /// Any wall one flies along rather than at.
+    pub const SLANT: [u16; 2] = [0x427d, 0x427e];
+    pub const SLANT_AIR: [u16; 2] = [0x427f, 0x4280];
+    /// At a wall that gives way, and at something that stands by itself.
+    pub const SOFT: [u16; 2] = [0x429b, 0x429c];
+    pub const SOFT_AIR: [u16; 2] = [0x429d, 0x429e];
+    pub const THING: [u16; 2] = [0x4281, 0x4282];
+    pub const THING_AIR: [u16; 2] = [0x4284, 0x4283];
     pub const EDGE: [u16; 2] = [0x4246, 0x4247];
     pub const FELL: u16 = 0x4251;
     /// The falls most attacks lead to, of one who stands and in the air: every fighter has their motions.
@@ -286,6 +296,8 @@ pub struct Player {
     juggled: i32,
     /// Damages still to come of a throw: how much, at which frame.
     owed: Vec<(u16, u16)>,
+    /// The arena's thing they are thrown against.
+    against: Option<usize>,
     lie: u16,
     /// The last place that was on the floor.
     stood: Vec2,
@@ -295,8 +307,25 @@ pub struct Player {
     low: bool,
     /// Thrown at a wall already.
     slammed: bool,
+    /// They have leaned at a wall since they were last free, or were thrown.
+    leaned: bool,
+    /// The motion is played with left and right changed.
+    mirrored: bool,
+    /// Where the last blow met them.
+    met: Vec2,
     /// Whose file the motion is from, when it is not their own: who throws has the victim's motions too.
     lent: Option<usize>,
+}
+
+/// Bones above `pos` with left and right changed: those of the other side, as a mirror across `face` shows them.
+pub fn mirrored(b: &Bones, pos: Vec2, face: Vec2) -> Bones {
+    const OTHER: [usize; 17] = [0, 1, 2, 9, 10, 11, 12, 13, 14, 3, 4, 5, 6, 7, 8, 16, 15];
+    let turn = Quat::from_rotation_y(face.x.atan2(face.y));
+    let (back, at) = (turn.inverse(), Vec3::new(pos.x, 0., pos.y));
+    OTHER.map(|k| {
+        let (q, o) = (back * b[k].0, back * (b[k].1 - at));
+        (turn * Quat::from_xyzw(q.x, -q.y, -q.z, q.w), turn * (o * Vec3::new(-1., 1., 1.)) + at)
+    })
 }
 
 impl Player {
@@ -341,11 +370,15 @@ impl Player {
             struck: 0,
             juggled: 0,
             owed: vec![],
+            against: None,
             lie: 0,
             stood: pos,
             left: NONE,
             low: false,
             slammed: false,
+            leaned: false,
+            mirrored: false,
+            met: pos,
             lent: None,
         }
     }
@@ -363,7 +396,8 @@ impl Player {
     }
     pub fn bones(&self, all: &[Fighter]) -> Bones {
         let sizes = &all[self.fighter].skeleton;
-        self.from(all).bones(sizes, self.motion, self.frame, self.pos, self.floor + self.height, self.face)
+        let bones = self.from(all).bones(sizes, self.motion, self.frame, self.pos, self.floor + self.height, self.face);
+        if self.mirrored { mirrored(&bones, self.pos, self.face) } else { bones }
     }
     /// The bones as they are seen: from the last motion over into this one.
     pub fn seen(&self, all: &[Fighter]) -> Bones {
@@ -486,7 +520,7 @@ impl Player {
         self.was = Some(self.seen(all));
         self.lent = None;
         self.left = NONE;
-        self.slammed = false;
+        (self.slammed, self.mirrored) = (false, false);
         (self.pace, self.part, self.still, self.heard) = (1., 0., 0, -1);
         self.fresh = 0;
         self.doing = doing;
@@ -494,6 +528,7 @@ impl Player {
         self.frame = 0;
         self.struck = 0;
         self.owed.clear();
+        self.against = None;
     }
     fn act(&mut self, all: &[Fighter], doing: Doing, action: u16) {
         self.play(all, doing, all[self.fighter].action(action).0);
@@ -729,7 +764,8 @@ impl Player {
         let length = f.length(self.motion);
         if self.frame < length && self.frame != last {
             let (a, b) = (f.root(self.motion, last), f.root(self.motion, self.frame));
-            self.pos += ground(self.face, b.x - a.x, b.z - a.z);
+            let side = if self.mirrored { a.x - b.x } else { b.x - a.x };
+            self.pos += ground(self.face, side, b.z - a.z);
         }
         let over = if self.left == NONE {
             self.frame >= length
@@ -899,7 +935,11 @@ pub enum Cue {
     Speech(usize, u16),
     Common(u16),
     Line(u16),
+    /// Of one of the arena's things as it is hit.
+    Thing(usize),
 }
+/// Something breaks.
+const CRASH: u16 = 0x11;
 /// What the announcer says.
 mod line {
     pub const READY: u16 = 1;
@@ -912,6 +952,17 @@ mod line {
     pub const LOSE: u16 = 11;
 }
 
+/// The partner in a throw of player `side`, whose place they take at its end.
+#[derive(Clone)]
+pub struct Help {
+    pub player: Player,
+    side: usize,
+    /// The throw it is of the thrower's `Fighter::paired`.
+    pair: usize,
+    /// They run up to the throw of their own: how far a tick, and for how many yet.
+    run: Option<(Vec2, u16)>,
+}
+
 #[derive(Clone)]
 pub struct Fight {
     pub mode: Mode,
@@ -921,6 +972,7 @@ pub struct Fight {
     pub bench: [Vec<Waiting>; 2],
     /// Who runs out after they changed places, and for how long yet.
     pub leaving: Option<(Player, u16)>,
+    pub help: Option<Help>,
     /// Who of the players the computer plays. The others get the pads in their order.
     pub com: [bool; 4],
     /// From the left of the picture to the right; it turns as the players go round each other.
@@ -945,6 +997,9 @@ pub struct Fight {
     pub ground: Option<Arc<Ground>>,
     /// What to say of the last hit, for how long yet, and whose it is.
     pub word: Option<(&'static str, u8, usize)>,
+    /// Which of the arena's things are no more, a bit for each; those that were hit, and how many ticks ago.
+    pub broken: u64,
+    pub blows: Vec<(usize, u32)>,
     /// How long the camera shakes yet.
     pub shake: u8,
     /// Where the one who falls went over, and the way back from there.
@@ -999,6 +1054,7 @@ impl Fight {
             players: ids.iter().enumerate().take(count).map(player).collect(),
             bench: [0, 1].map(bench),
             leaving: None,
+            help: None,
             com: match mode {
                 Mode::Demo | Mode::Watch => [true; 4],
                 Mode::Versus | Mode::Practice => [false; 4],
@@ -1020,6 +1076,8 @@ impl Fight {
             cues: vec![],
             ground: None,
             word: None,
+            broken: 0,
+            blows: vec![],
             shake: 0,
             edge: (Vec2::ZERO, Vec2::X),
             quiet: 0,
@@ -1105,6 +1163,7 @@ impl Fight {
             [p.hp, p.action, p.motion, p.frame, p.foe as u16].into_iter().for_each(|n| add(n.into()));
         }
         [self.line.x, self.line.y].into_iter().for_each(|n| add(n.to_bits()));
+        [self.broken as u32, (self.broken >> 32) as u32].into_iter().for_each(&mut add);
         self.bench.iter().flatten().for_each(|w| add(u32::from(w.hp) << 8 | w.pick as u32));
         h
     }
@@ -1280,6 +1339,9 @@ impl Fight {
         let due: u16 = p.owed.iter().filter(|o| p.passes(o.1)).map(|o| o.0).sum();
         p.heard = p.frame.into();
         if due > 0 {
+            if let Some(k) = p.against.take() {
+                self.smash(k);
+            }
             self.hurt(i, due);
             self.puff(hit(due), self.players[i].bones(all)[0].1);
         }
@@ -1320,27 +1382,175 @@ impl Fight {
         if !over && !stop.hard() {
             return;
         }
-        let list = if over { common::EDGE } else { [common::WALL, common::WALL_AIR][usize::from(p.height > 0.3)] };
+        // (0xA4840: within 30 degrees of straight at it, or 60; one only slides along it otherwise)
+        let straight = hard / way.length();
+        let slant = !over && stop.thing.is_none() && straight < 0.866;
+        if slant && straight < 0.5 {
+            return;
+        }
+        let lists = match stop.thing {
+            _ if slant => [common::SLANT, common::SLANT_AIR],
+            Some(_) => [common::THING, common::THING_AIR],
+            None if stop.stone => [common::WALL, common::WALL_AIR],
+            None => [common::SOFT, common::SOFT_AIR],
+        };
+        // (0xA5650: once until they are free again, not after a throw, and only from less than 2.5 m away)
+        let high = p.height > 0.3;
+        let leans = !p.leaned && !slant && !high && stop.thing.is_none() && p.pos.distance(p.met) < 2.5;
+        let list = if over {
+            common::EDGE
+        } else if leans {
+            common::LEAN
+        } else {
+            lists[usize::from(high)]
+        };
         let Some(r) = g.reaction(list[behind]).filter(|r| g.has(r.0)) else { return };
         let at = p.bones(all)[1].1;
         let hips = p.from(all).root(p.motion, p.frame).y + p.height;
         let p = &mut self.players[i];
         p.react(all, Fall, r, None);
-        p.slammed = true;
+        (p.slammed, p.leaned) = (true, true);
         p.face = if behind == 1 { -stop.out } else { stop.out };
         p.height = (hips - g.root(r.0, 0).y).max(0.);
         (p.rise, p.drift, p.pull) = (0., Vec2::ZERO, PLAIN);
+        // (it goes on to the side one came from)
+        let on = g.root(r.0, g.length(r.0) / 2).x - g.root(r.0, 0).x;
+        p.mirrored = slant && ground(p.face, on, 0.).dot(way) < 0.;
         self.shake = SHAKE;
         if over {
             (p.rise, p.drift) = (0.06, stop.out * -0.055);
+            // (through the panel, not the pillar next to it: the picture cuts now anyhow)
+            if let Some(g) = &self.ground
+                && let Some(k) = g.panel(p.pos)
+            {
+                let along = stop.out.perp();
+                let off = (p.pos - g.things[k].at).dot(along);
+                let wide = g.things[k].radius;
+                p.pos -= along * (off - off.clamp(-wide, wide));
+            }
             self.edge = (p.pos, stop.out);
             self.phase = Phase::Drop(i, 0);
             self.camera.cut();
         } else {
             // (a glancing one hurts less)
-            self.hurt(i, if hard < 0.6 * way.length() { 5 } else { 10 });
+            self.hurt(i, if slant { 5 } else { 10 });
             self.puff(Fx::Land, at);
+            if let Some(k) = stop.thing {
+                self.smash(k);
+            }
         }
+    }
+    /// Player 0 flies at the first plain wall in one of 32 directions from the start, `turn` off the way straight at it.
+    #[cfg(test)]
+    pub fn throw_along(&mut self, all: &[Fighter], n: usize, turn: f32, high: f32, back: bool) -> Option<Vec2> {
+        let g = self.ground.clone()?;
+        let way = Vec2::from_angle(n as f32 * 0.196);
+        let (far, stop) = g.ahead(g.start, way, 40., 0).filter(|s| s.1.hard() && !s.1.edge() && s.1.thing.is_none())?;
+        let at = g.start + way * far;
+        let way = Vec2::from_angle(turn).rotate(-stop.out);
+        self.players[1].pos = g.keep(at, at + stop.out * 6., u64::MAX).0;
+        self.players[1].stood = self.players[1].pos;
+        let p = &mut self.players[0];
+        p.pos = at - way * 0.9;
+        if g.keep(p.pos, p.pos - way * 0.1, 0).1.is_some() || g.free(p.pos, g.start) < 1. {
+            return None;
+        }
+        (p.stood, p.face) = (p.pos, if back { -way } else { way });
+        let r = all[p.fighter].reaction(common::FALLS[1])?;
+        p.react(all, Fall, r, None);
+        (p.height, p.rise, p.drift) = (high, 0.05, way * 0.08);
+        Some(stop.out)
+    }
+    /// The motion player i is in, and whether it is mirrored.
+    #[cfg(test)]
+    pub fn shows(&self, i: usize) -> (u16, bool) {
+        (self.players[i].motion, self.players[i].mirrored)
+    }
+    /// Player i flies at thing k, from where there is room; whether it was hit.
+    #[cfg(test)]
+    pub fn throw_at(&mut self, all: &[Fighter], i: usize, k: usize) -> bool {
+        let Some(g) = self.ground.clone() else { return false };
+        let at = g.things[k].at;
+        let ways = (0..16).map(|n| Vec2::from_angle(n as f32 * 0.393));
+        let Some(way) = ways.into_iter().find(|w| {
+            let from = at - *w * 5.;
+            let room = from.distance(at) - g.things[k].radius > 1.;
+            room && g.free(from, at) == 1. && g.keep(from, from + *w * 0.1, 0).1.is_none()
+        }) else {
+            return false;
+        };
+        let away = at + way.perp() * 6.;
+        self.players[1 - i].pos = g.keep(at, away, u64::MAX).0;
+        self.players[1 - i].stood = self.players[1 - i].pos;
+        let p = &mut self.players[i];
+        p.pos = at - way * (g.things[k].radius + 0.6);
+        (p.stood, p.face) = (p.pos, way);
+        let Some(r) = all[p.fighter].reaction(common::FALLS[1]) else { return false };
+        p.react(all, Fall, r, None);
+        (p.height, p.rise, p.drift) = (1., 0.05, way * 0.08);
+        for _ in 0..40 {
+            self.tick(all, &Input::default());
+            if !self.blows.is_empty() {
+                return true;
+            }
+        }
+        false
+    }
+    /// Player 0 flies at an edge, where there is room: whether they go over it.
+    #[cfg(test)]
+    pub fn throw_over(&mut self, all: &[Fighter], (at, out): (Vec2, Vec2)) -> bool {
+        let Some(g) = self.ground.clone() else { return false };
+        if g.free(at + out * 0.01, at + out * 3.) < 1. {
+            return false;
+        }
+        let from = [at + out * 0.8, at + out * 2.8];
+        for (p, from) in self.players.iter_mut().zip(from) {
+            (p.pos, p.stood, p.face) = (from, from, out);
+        }
+        let p = &mut self.players[0];
+        let Some(r) = all[p.fighter].reaction(common::FALLS[1]) else { return false };
+        p.react(all, Fall, r, None);
+        (p.height, p.rise, p.drift) = (1., 0.05, out * -0.08);
+        (0..40).any(|_| {
+            self.tick(all, &Input::default());
+            matches!(self.phase, Phase::Drop(..))
+        })
+    }
+    /// Player 0 does throw `n` with a wall where it needs one: which throw comes of it.
+    #[cfg(test)]
+    pub fn throw_at_wall(&mut self, all: &[Fighter], n: usize) -> Option<(u16, u16)> {
+        let g = self.ground.clone()?;
+        let f = &all[self.players[0].fighter];
+        let (action, becomes) = (f.walled[n].0, f.walled[n].1);
+        let what = f.action(action);
+        let (reach, turn) = if what.2 == state::HELD { &f.holds } else { &f.throws }[usize::from(what.3)].wall?;
+        // (straight at the nearest wall of stone)
+        let (at, stop) = (0..64).find_map(|k| {
+            let way = Vec2::from_angle(k as f32 * PI / 32.);
+            let (far, stop) = g.ahead(g.start, way, 40., 0).filter(|s| s.1.stone && !s.1.edge())?;
+            (way.dot(-stop.out) > 0.95).then_some((g.start + way * far, stop))
+        })?;
+        let turn = -(turn as f32) / 32768. * PI;
+        let face = ground(-stop.out, turn.sin(), turn.cos());
+        let near = f.walled[n].2.max(0.) * 0.8;
+        let pos = at + stop.out * if near > 0. { near } else { (reach * 0.8).min(1.5) };
+        (self.players[1].pos, self.players[1].stood) = (pos, pos);
+        let own = g.keep(pos, pos - face * 0.9, 0).0;
+        (self.players[0].pos, self.players[0].stood, self.players[0].face) = (own, own, face);
+        self.throw(all, 0, 1, action).then_some(())?;
+        Some((self.players[0].action, becomes))
+    }
+    /// Thing k of the arena is hit: it breaks, or sheds what it bears.
+    fn smash(&mut self, k: usize) {
+        let Some(t) = self.ground.as_ref().and_then(|g| g.things.get(k)) else { return };
+        self.broken |= u64::from(t.breaks) << k;
+        self.blows.retain(|b| b.0 != k);
+        self.blows.push((k, 0));
+        // (the windows have a sound of their own)
+        if t.kind == 0 || t.kind == PANEL && t.sounds.is_empty() {
+            self.cues.push(Cue::Common(CRASH));
+        }
+        self.cues.push(Cue::Thing(k));
     }
 
     /// Player j goes after the one who fell: ends what they do, runs to the edge and leaps.
@@ -1357,7 +1567,7 @@ impl Fight {
         p.advance(all, way, false, f32::MAX);
         let mut near = (p.pos - edge).dot(out) < 1.;
         if let Some(g) = &self.ground {
-            let (at, stop) = g.keep(from, p.pos);
+            let (at, stop) = g.keep(from, p.pos, self.broken);
             (p.pos, p.floor) = (at, g.height(at));
             near |= stop.is_some();
         }
@@ -1390,14 +1600,15 @@ impl Fight {
             // nobody leaves the picture or the ring; one held by another is moved with them
             if n == 2 || (a.hp > 0 && b.hp > 0) {
                 let far = FAR[usize::from(n > 2)];
-                let axis = (q - p).normalize_or(self.line) * (p.distance(q) - far).max(0.) * 0.5;
+                // (what brings one far off at once, a partner's throw, is made up for little by little)
+                let axis = (q - p).normalize_or(self.line) * ((p.distance(q) - far) * 0.5).clamp(0., 0.15);
                 p += axis;
                 q -= axis;
             }
             (self.players[i].pos, self.players[j].pos) = (p, q);
         }
         let keep = |p: Vec2, from: Vec2| {
-            self.ground.as_ref().map_or_else(|| (p.clamp_length_max(RADIUS), None), |g| g.keep(from, p))
+            self.ground.as_ref().map_or_else(|| (p.clamp_length_max(RADIUS), None), |g| g.keep(from, p, self.broken))
         };
         let kept: Vec<_> = self.players.iter().map(|p| keep(p.pos, p.stood)).collect();
         let stops: Vec<_> = self.players.iter().zip(&kept).map(|(p, k)| k.1.map(|s| (s, p.pos - p.stood))).collect();
@@ -1455,12 +1666,18 @@ impl Fight {
 
     /// Player i starts throw or hold `action`; player j suffers the action after it.
     fn throw(&mut self, all: &[Fighter], i: usize, j: usize, action: u16) -> bool {
+        self.throws(all, i, j, action, None)
+    }
+    /// `pair`: with the motions of this one of the fighter's throws with partners.
+    fn throws(&mut self, all: &[Fighter], i: usize, j: usize, action: u16, pair: Option<usize>) -> bool {
         let f = &all[self.players[i].fighter];
+        let wall = self.walled(all, i, j, action, pair);
+        let action = wall.as_ref().map_or(action, |w| w.0.1);
         let what = f.action(action);
         let list = if what.2 == state::HELD { &f.holds } else { &f.throws };
-        let victim = f.action(action + 1).0;
+        let [motion, victim] = [action, action + 1].map(|n| f.motion(n, pair));
         let Some(pair) = list.get(usize::from(what.3)) else { return false };
-        if !f.has(what.0) || !f.has(victim) {
+        if !f.has(motion) || !f.has(victim) {
             return false;
         }
         let scale = match self.players[j].counter(all, self.players[i].face) {
@@ -1470,16 +1687,28 @@ impl Fight {
         };
         let Ok([a, b]) = self.players.get_disjoint_mut([i, j]) else { return false };
         (a.foe, b.foe, b.by) = (j, i, i);
-        a.act(all, Throw, action);
-        a.since = 0;
+        a.play(all, Throw, motion);
+        (a.action, a.since) = (action, 0);
+        if let Some((_, way, stop, _)) = wall.as_ref().filter(|w| w.0.5) {
+            // (what lay at an angle to the wall before is square to it now)
+            a.face = Vec2::from_angle(way.angle_to(-stop.out)).rotate(a.face);
+        }
         // both motions are in the attacker's space
         let place = a.pos - ground(a.face, f.root(a.motion, 0).x, f.root(a.motion, 0).z);
         b.was = Some(b.seen(all));
         (b.lent, b.doing, b.action, b.motion, b.frame, b.fresh) = (Some(a.fighter), Thrown, NONE, victim, 0, 0);
+        b.leaned = true;
         let root = f.root(victim, 0);
         b.face = a.face;
         b.pos = place + ground(a.face, root.x, root.z + pair.apart);
         (b.height, b.rise, b.juggled, b.lie) = (0., 0., 0, 0);
+        if let Some((w, _, stop, at)) = &wall {
+            if w.3 > 0. {
+                let by = stop.out * (w.3 - (b.pos - *at).dot(stop.out));
+                (a.pos, b.pos) = (a.pos + by, b.pos + by);
+            }
+            b.against = stop.thing;
+        }
         (b.left, b.pace, b.part, b.still, b.heard, b.stun) = (NONE, 1., 0., 0, -1, None);
         // the victim's script has when each part of the damage is felt; what it has no frame for comes with the last
         let mut frames: Vec<u16> = f.script(victim).into_iter().flat_map(|s| s.of(op::HURT)).map(|o| o.0).collect();
@@ -1489,6 +1718,153 @@ impl Fight {
         b.owed = pair.damage.iter().map(|&d| scaled(d, scale)).zip(frames).collect();
         (self.think[i], self.think[j]) = (20, 20);
         true
+    }
+
+    /// For the tests: player 0 throws player 1 with `action` from close by, with the partner if they do that.
+    #[cfg(test)]
+    pub fn throw_now(&mut self, all: &[Fighter], action: u16) -> bool {
+        self.players[1].pos = self.players[0].pos + self.players[0].face;
+        self.players[1].face = -self.players[0].face;
+        self.throw_together(all, 0, 1, action)
+    }
+    /// In a tag battle, throw `action` of player i on player j becomes one with the partner, if those two have one for it.
+    fn throw_together(&mut self, all: &[Fighter], i: usize, j: usize, action: u16) -> bool {
+        if self.mode != Mode::Tag || self.help.is_some() {
+            return false;
+        }
+        let Some(&w) = self.bench[i].iter().find(|w| w.hp > 0) else { return false };
+        let lent = self.players[i].fighter;
+        let (f, g) = (&all[lent], &all[w.fighter]);
+        let fits = |p: &Paired| p.from == action && p.with.as_ref().is_none_or(|id| *id == g.id);
+        let Some(k) = f.paired.iter().position(fits) else { return false };
+        let p = &f.paired[k];
+        let far = p.apart + if p.mate.is_none() { g.aid.map_or(0., |a| a.0) } else { 0. };
+        if (p.mate.is_none() && g.aid.is_none()) || !self.throws(all, i, j, p.act, Some(k)) {
+            return false;
+        }
+        let (a, b) = (&self.players[i], &self.players[j]);
+        let keep = |to: Vec2| self.ground.as_ref().map_or(to, |g| g.keep(b.pos, to, self.broken).0);
+        let mut mate = Player {
+            pick: w.pick,
+            hp: w.hp,
+            rest: w.rest,
+            ..Player::new(i, a.team, w.fighter, keep(b.pos - a.face * far))
+        };
+        (mate.foe, mate.by, mate.right, mate.stood, mate.face) = (j, j, a.right, mate.pos, a.face);
+        mate.floor = self.ground.as_ref().map_or(a.floor, |g| g.height(mate.pos));
+        let run = match p.mate {
+            Some(n) => {
+                // (the one at a wall has the three in a row)
+                let n = if a.action == p.act { n } else { a.action + 2 };
+                let motion = Some(f.motion(n, Some(k))).filter(|&m| f.has(m)).or_else(|| f.next_motion(b.motion));
+                let Some(motion) = motion else { return true };
+                mate.play(all, Throw, motion);
+                mate.lent = Some(lent);
+                // (where they come from is in the second frame: the first is of nothing)
+                mate.advance(all, a.face, false, 0.);
+                None
+            }
+            None => {
+                // to where their own throw begins with the other where they are at the end of this one
+                let act = g.aid.map_or(common::STANCE, |a| a.1);
+                let ticks = f.length(a.motion).min(f.length(b.motion)).saturating_sub(1).max(1);
+                let [from, to] = [0, ticks].map(|n| f.root(b.motion, n));
+                let [mine, theirs] = [act, act + 1].map(|n| g.root(g.motion(n, None), 0));
+                let apart = g.throws.get(usize::from(g.action(act).3)).map_or(1., |t| t.apart);
+                let to = b.pos + ground(a.face, to.x - from.x, to.z - from.z)
+                    - ground(a.face, theirs.x - mine.x, theirs.z - mine.z + apart);
+                mate.act(all, Step, common::RUN);
+                Some(((to - mate.pos) / f32::from(ticks), ticks))
+            }
+        };
+        mate.was = None;
+        // (it may be the one who just ran out)
+        self.leaving = None;
+        self.help = Some(Help { player: mate, side: i, pair: k, run });
+        true
+    }
+    /// The tick of a partner in a throw: at its end they are the one who fights.
+    fn helps(&mut self, all: &[Fighter]) {
+        let Some(mut h) = self.help.take() else { return };
+        let i = h.side;
+        let j = self.players[i].foe;
+        let from = h.player.pos;
+        if let Some((by, left)) = &mut h.run {
+            h.player.frame = (h.player.frame + 1) % all[h.player.fighter].length(h.player.motion).max(1);
+            h.player.pos += *by;
+            *left -= 1;
+        } else {
+            h.player.advance(all, h.player.face, false, 0.);
+        }
+        if let Some(g) = &self.ground {
+            h.player.pos = g.keep(from, h.player.pos, self.broken).0;
+            h.player.floor = g.height(h.player.pos);
+        }
+        h.player.stood = h.player.pos;
+        // (what is heard of them comes from the place of who fights)
+        std::mem::swap(&mut self.players[i], &mut h.player);
+        self.script(all, i);
+        std::mem::swap(&mut self.players[i], &mut h.player);
+        let over = h.run.map_or(h.player.doing != Throw, |r| r.1 == 0);
+        if !over && self.players[i].doing == Throw {
+            self.help = Some(h);
+            return;
+        }
+        let Some(at) = self.bench[i].iter().position(|w| w.pick == h.player.pick) else { return };
+        let w = self.bench[i].remove(at);
+        (h.player.hp, h.player.rest) = (w.hp, w.rest);
+        let old = std::mem::replace(&mut self.players[i], h.player);
+        let (thrower, ends) = (old.fighter, h.run.is_some());
+        let away = -old.face;
+        self.leaves(all, i, old, away);
+        let g = &all[self.players[i].fighter];
+        if self.players[j].doing != Thrown {
+            return;
+        }
+        if ends {
+            if let Some((_, act, row)) = g.aid
+                && self.throw(all, i, j, act)
+                && let Some(t) = g.throws.get(row)
+            {
+                // (as much as the disc says of the one it has no motions for)
+                let b = &mut self.players[j];
+                let last = b.owed.last().map_or(0, |o| o.1);
+                let when: Vec<_> =
+                    b.owed.iter().map(|o| o.1).chain(std::iter::repeat(last)).take(t.damage.len()).collect();
+                b.owed = t.damage.iter().copied().zip(when).collect();
+            }
+        } else if let Some(n) = all[thrower].paired.get(h.pair).and_then(|p| p.then)
+            && let Some(k) = g.paired.iter().position(|p| p.act == n && p.with.as_ref() == Some(&all[thrower].id))
+        {
+            self.throws(all, i, j, n, Some(k));
+        }
+    }
+
+    /// What becomes of throw `action` of player i at the wall next to player j, if it is one of those: the way there,
+    /// the wall, and the point of it.
+    fn walled<'a>(
+        &self,
+        all: &'a [Fighter],
+        i: usize,
+        j: usize,
+        action: u16,
+        pair: Option<usize>,
+    ) -> Option<(&'a Walled, Vec2, Stop, Vec2)> {
+        let (g, a, b) = (self.ground.as_ref()?, &self.players[i], &self.players[j]);
+        let f = &all[a.fighter];
+        let what = f.action(action);
+        let (reach, turn) = if what.2 == state::HELD { &f.holds } else { &f.throws }.get(usize::from(what.3))?.wall?;
+        let turn = turn as f32 / 32768. * PI;
+        let way = ground(a.face, turn.sin(), turn.cos());
+        let (far, stop) = g.ahead(b.pos, way, reach, self.broken)?;
+        // (0x1555: not a glancing one; and nothing to be thrown at where one would fall)
+        if way.dot(-stop.out) < 0.866 || (stop.edge() && g.falls.is_some()) {
+            return None;
+        }
+        let fits = |w: &&Walled| {
+            w.0 == action && (w.2 == 0. || far <= w.2) && (w.4 || stop.stone) && f.has(f.motion(w.1, pair))
+        };
+        Some((f.walled.iter().find(fits)?, way, stop, b.pos + way * far))
     }
 
     fn contact(&mut self, all: &[Fighter]) -> Event {
@@ -1529,7 +1905,7 @@ impl Fight {
                     {
                         self.players[i].struck = 1;
                         if let Some(n) = a.catches(f, b)
-                            && self.throw(all, i, j, n)
+                            && (self.throw_together(all, i, j, n) || self.throw(all, i, j, n))
                         {
                             event = Event::Hit(j);
                         }
@@ -1617,6 +1993,7 @@ impl Fight {
         }
         let p = &mut self.players[j];
         p.react(all, Hit, r, blow.ticks);
+        p.met = p.pos;
         p.stun = (r.1 == state::STUN).then_some((blow.stun.0, blow.stun.1, if r.2 == 255 { 7 } else { r.2.into() }));
         p.face = if blow.behind { a.face } else { -a.face };
         if let Some(l) = blow.launch {
@@ -1648,6 +2025,7 @@ impl Fight {
         (next.wins, next.com) = (self.wins, self.com);
         next.round = self.round.saturating_add(1);
         next.seed = self.seed;
+        (next.broken, next.blows) = (self.broken, std::mem::take(&mut self.blows));
         let ground = self.ground.take();
         *self = next;
         if let Some(g) = ground {
@@ -1680,7 +2058,7 @@ impl Fight {
         let away = (old.pos - self.players[old.foe].pos).normalize_or(if i == 0 { -self.line } else { self.line });
         // (behind where the other stood, and on the floor there)
         let want = old.pos + away * 0.5;
-        let pos = self.ground.as_ref().map_or(want, |g| g.keep(old.pos, want).0);
+        let pos = self.ground.as_ref().map_or(want, |g| g.keep(old.pos, want, self.broken).0);
         let mut new = Player { pick: w.pick, hp: w.hp, rest: w.rest, ..Player::new(i, old.team, w.fighter, pos) };
         (new.foe, new.by, new.right, new.stood) = (old.foe, old.by, old.right, pos);
         new.face = -away;
@@ -1688,7 +2066,12 @@ impl Fight {
         new.act(all, Jump, common::LEAP);
         (new.frame, new.heard, new.was) = (63, 63, None);
         (new.height, new.rise, new.pull) = (2.6, -0.1, PLAIN);
-        let mut old = std::mem::replace(&mut self.players[i], new);
+        let old = std::mem::replace(&mut self.players[i], new);
+        self.leaves(all, i, old, away);
+        true
+    }
+    /// `old` of side i goes to the bench, `away` from the others.
+    fn leaves(&mut self, all: &[Fighter], i: usize, mut old: Player, away: Vec2) {
         self.bench[i].push(Waiting { pick: old.pick, fighter: old.fighter, hp: old.hp, rest: old.rest });
         if old.hp > 0 {
             old.act(all, Step, common::RUN);
@@ -1697,7 +2080,6 @@ impl Fight {
         old.face = away;
         self.leaving = Some((old, GOES));
         self.wait[i] = AGAIN;
-        true
     }
     /// The benches' tick: who asks for the partner, whose partner has to come, and what those who wait get back.
     fn tag(&mut self, all: &[Fighter], pads: [u16; 4]) {
@@ -1738,7 +2120,7 @@ impl Fight {
                 p.frame %= long;
                 let to = p.pos + p.face * 0.09;
                 if let Some(g) = &self.ground {
-                    let (at, stop) = g.keep(p.pos, to);
+                    let (at, stop) = g.keep(p.pos, to, self.broken);
                     (p.pos, p.floor) = (at, g.height(at));
                     // (at a wall there is no further)
                     *left = if stop.is_some() { (*left).min(6) } else { *left };
@@ -1769,7 +2151,7 @@ impl Fight {
             }
             let way = if k == i { -line } else { Vec2::from_angle(ways.next().unwrap_or(0.)).rotate(line) };
             let (along, height) = if k == i { (0., 4.5) } else { (1.9, 9.) };
-            p.pos = g.keep(g.start, g.start + way * along).0;
+            p.pos = g.keep(g.start, g.start + way * along, 0).0;
             (p.stood, p.floor) = (p.pos, g.height(p.pos));
             (p.rise, p.drift, p.pull) = (-0.15, Vec2::ZERO, PLAIN);
             p.face = -way;
@@ -1789,9 +2171,17 @@ impl Fight {
         }
         self.line = line;
         self.leaving = None;
+        self.help = None;
         self.puffs.clear();
         self.camera.cut();
+        (self.broken, self.blows) = (0, vec![]);
+        // (from roof to roof there is no wall to come down)
+        let again = g.falls.as_ref().is_some_and(|f| self.ground.as_ref().is_some_and(|g| f.to.contains(&g.id)));
+        let debris: Vec<_> = (0..g.things.len()).filter(|&k| g.things[k].kind == DEBRIS && !again).collect();
         self.ground = Some(g);
+        debris.into_iter().for_each(|k| self.smash(k));
+        // (the first picture there is seen from there)
+        self.film(all);
     }
     /// Who leaps first after player i: who threw them down, if they still stand.
     fn after(&self, i: usize) -> usize {
@@ -1808,9 +2198,11 @@ impl Fight {
         let ground = self.ground.as_deref();
         // (among more than two, those who still stand)
         let few = self.players.len() == 2;
-        let shown: Vec<_> = self.players.iter().filter(|p| few || p.hp > 0).collect();
+        let mut shown: Vec<_> = self.players.iter().filter(|p| few || p.hp > 0).collect();
         let (a, b) = if few { (0, 1) } else { self.apart() };
         let mid = (self.players[a].pos + self.players[b].pos) * 0.5;
+        // (the partner in a throw, once they are there)
+        shown.extend(self.help.iter().map(|h| &h.player).filter(|p| p.pos.distance(mid) < 2.));
         let floor = ground.map_or(0., |g| g.height(mid));
         let head = |p: &Player| p.bones(all)[1].1.y;
         // (who is upside down has the head lowest)
@@ -1874,7 +2266,7 @@ impl Fight {
         let n = self.players.len();
         for (i, p) in self.players.iter_mut().enumerate() {
             let place = self.mode.place(i, n, g.line);
-            p.pos = if n == 2 { g.start + place } else { g.keep(g.start, g.start + place).0 };
+            p.pos = if n == 2 { g.start + place } else { g.keep(g.start, g.start + place, self.broken).0 };
             p.face = if n == 2 || self.mode == Mode::Free { -place.normalize_or(g.line) } else { g.line };
             if self.mode == Mode::Teams && i % 2 == 1 {
                 p.face = -g.line;
@@ -1907,6 +2299,7 @@ impl Fight {
         let event = self.step(all, input);
         let heads: Vec<_> = self.players.iter().map(|p| p.bones(all)[1].1 + Vec3::Y * 0.1).collect();
         for p in &mut self.players {
+            p.leaned &= p.doing != Free;
             p.look(all, heads[p.foe]);
         }
         self.film(all);
@@ -2022,6 +2415,7 @@ impl Fight {
         if matches!(self.phase, Phase::Result(1..SLOW)) && self.ticks.is_multiple_of(2) && !self.over() {
             return Event::None;
         }
+        self.blows.iter_mut().for_each(|b| b.1 += 1);
         self.puffs.retain_mut(|p| {
             p.age += 1;
             p.age < p.kind.life()
@@ -2086,10 +2480,14 @@ impl Fight {
                 }
                 self.phase = Phase::Drop(i, n + 1);
                 let after = self.after(i);
+                // (0x11B250: the wall bursts where the first goes through)
+                if let Some(k) = self.ground.as_ref().and_then(|g| g.panel(self.edge.0)).filter(|_| self.past(i) > 0.)
+                    && self.broken >> k & 1 == 0
+                {
+                    self.smash(k);
+                }
                 // the picture cuts to the arena below in the middle of the fall (at last also if the other does not come)
-                // shortcut: Azuchi's walls do not break, so there it cuts before one goes through; until they do
-                let shut = self.ground.as_ref().and_then(|g| g.falls.as_ref()).is_some_and(|f| f.to[0] == "jc3");
-                let gone = self.players[after].height < -2. || (shut && self.past(after) > 0.) || n > 240;
+                let gone = self.players[after].height < -2. || n > 240;
                 return if gone { Event::Drop } else { Event::None };
             }
         };
@@ -2124,6 +2522,7 @@ impl Fight {
             let danger = self.enemies(i).any(|j| comes(&self.players[j]));
             self.go_on(all, i, ways[i], between[i].length(), danger, playing);
         }
+        self.helps(all);
         if !playing {
             self.space(all);
             return Event::None;
