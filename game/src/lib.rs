@@ -54,7 +54,7 @@ const STAGES: [Stage; 16] = [
     (5, [0, 0, 0], &["bea"]),
     (5, [0, 1, 0], &["be2"]),
     (6, [0, 1, 1], &["wod"]),
-    (7, [0, 0, 2], &["jcs", "jc2", "jc3"]),
+    (7, [0, 0, 2], &["jcs", "jc2", "jc3", "jc32"]),
     (8, [0, 0, 1], &["snw"]),
     (9, [4, 0, 0], &["oil"]),
     (10, [2, 0, 0], &["pan"]),
@@ -110,6 +110,10 @@ pub struct Arena {
     /// What is heard there by itself.
     #[serde(default)]
     sounds: Vec<ambience::Sound>,
+    /// What stands there by itself, and the model with the pieces it leaves.
+    #[serde(default)]
+    things: Vec<ground::Post>,
+    pub pieces: Option<String>,
 }
 /// Towards each light and its color, the strongest first; the fog's color and from where to where it thickens.
 #[derive(Deserialize)]
@@ -121,6 +125,7 @@ pub struct Lights {
 impl Arena {
     fn ground(&self) -> Result<std::sync::Arc<ground::Ground>> {
         let mut g = ground::Ground::open(&self.floor, &read(&self.floor.file)?)?;
+        g = g.with(&self.id, &self.things)?;
         g.falls = self.falls.clone();
         if let Some(b) = &self.floor.blind {
             g.blind = Some((b.clone(), read(&b.file)?));
@@ -356,6 +361,19 @@ impl Default for Session {
 /// The disc's own settings (0x21B4C0): of the music, the effects, the voices.
 pub const VOLUMES: [f32; 3] = [0.8, 0.28, 0.21];
 
+/// Thing k of an arena is hit.
+fn crash(a: &Arena, k: usize) {
+    for (file, volume, _) in a.things.get(k).iter().flat_map(|t| &t.sounds) {
+        let path = format!("assets/{file}");
+        sdk::sound_file(sdk::SoundFile {
+            path: &path,
+            volume: volume * VOLUMES[1],
+            speed: 1.,
+            voice: None,
+            loop_at: None,
+        });
+    }
+}
 /// `who` the players' fighters are.
 fn cue(data: &Catalog, who: &[usize], cue: Cue) {
     // (who cries out is done with their last cry)
@@ -364,6 +382,7 @@ fn cue(data: &Catalog, who: &[usize], cue: Cue) {
         Cue::Common(id) => ("fight_se", id, VOLUMES[1], None),
         Cue::Speech(i, id) => ("line", id, VOLUMES[2], Some(i as u8)),
         Cue::Line(id) => ("line", id, VOLUMES[2], None),
+        Cue::Thing(_) => return,
     };
     let path = format!("assets/doa3/sounds/{bank}_{id:03}.flac");
     // the scripts name some that the banks leave empty
@@ -535,13 +554,17 @@ impl Session {
     }
     fn tick(&mut self, data: &Catalog, input: &Input) {
         self.age = self.age.wrapping_add(1);
+        let place = self.place(data);
         if let Some(f) = self.game.as_mut() {
             self.time = self.time.wrapping_add(1);
             let was = f.paused;
             let event = f.tick(&data.fighters, input);
             let who: Vec<_> = f.players.iter().map(|p| p.fighter).collect();
             for &c in &f.cues {
-                cue(data, &who, c);
+                match c {
+                    Cue::Thing(k) => crash(&data.arenas[place], k),
+                    _ => cue(data, &who, c),
+                }
             }
             if was != f.paused {
                 sdk::duck(f.paused);

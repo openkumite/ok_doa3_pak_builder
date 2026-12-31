@@ -8,6 +8,7 @@ use crate::{
     data::Bones,
     fight::{Fx, PUFFS, Puff, SHAKE},
     glb::{Extra, Info},
+    ground::Post,
     read,
     seen::{self, Bounds, Seen},
 };
@@ -33,8 +34,9 @@ const FADES: f32 = 0.07;
 const GOING: &str = "coming and going";
 /// The effects' sheet and the mesh of what is drawn with it over the picture.
 const SHEET: u32 = SLOTS as u32 * PER_SLOT;
-/// The arena's, and one for each fighter.
-const SLOTS: usize = 5;
+/// The arena's, one for each fighter, and the one of the pieces of what breaks there.
+const SLOTS: usize = 6;
+const PIECES: usize = 5;
 const SHEET_SIZE: Vec2 = Vec2::new(512., 832.);
 /// So many vertices of an arena's things may move: the smallest go first.
 const MOST: usize = 16_000;
@@ -172,6 +174,8 @@ pub struct Part {
     pub mirrors: bool,
     /// Which of `Model::things` it is of.
     pub thing: Option<usize>,
+    /// Which set of pieces it is of.
+    set: Option<usize>,
     /// It lies over another part, with that one's light: the colors without it.
     pub over: Vec<[f32; 3]>,
     /// How far it stands out: cloth has its two sides in the same place, each seen from its own alone on the disc.
@@ -403,6 +407,13 @@ pub struct Model {
     extras: Vec<(usize, Extra)>,
     pub faint: Vec<f32>,
     pub things: Vec<Thing>,
+    /// The nodes that are no more with a thing of the arena, and its number; which of the things are no more.
+    breaks: Vec<(usize, usize)>,
+    broken: u64,
+    /// Of the pieces of what breaks: the nodes of each set; and of the sets in the picture their age in ticks, and how
+    /// far from their place they are.
+    sets: Vec<Vec<usize>>,
+    flying: Vec<Option<(u32, Vec3)>>,
     /// The nodes of the 17 bones, and of all nodes the parents before their children.
     bones: Vec<usize>,
     order: Vec<usize>,
@@ -427,7 +438,7 @@ impl Drop for Model {
 impl Model {
     /// Reads a model and sends it to the engine.
     fn load(file: &str, slot: usize, polish: Option<(f32, f32)>, floor: Option<f32>) -> Result<Self> {
-        let mut this = Self::on(file, &read(file)?, slot != 0, polish, floor)?;
+        let mut this = Self::on(file, &read(file)?, (1..PIECES).contains(&slot), polish, floor)?;
         let base = slot as u32 * PER_SLOT;
         if slot == 0 {
             this.parts = std::mem::take(&mut this.parts).into_iter().flat_map(seen::pieces).collect();
@@ -483,6 +494,10 @@ impl Model {
             extras: vec![],
             faint: vec![],
             things: vec![],
+            breaks: vec![],
+            broken: 0,
+            sets: vec![],
+            flying: vec![],
             bones: vec![],
             order: vec![],
         };
@@ -524,6 +539,17 @@ impl Model {
         for ch in m.clips.get("moving").iter().flat_map(|c| &c.channels) {
             animated[ch.node] = true;
             roams[ch.node] |= !sways(&m.nodes[ch.node], &ch.track);
+        }
+        let sets: Vec<_> = (0..m.nodes.len()).map(|i| info.number(i, "set")).collect();
+        for (i, set) in sets.iter().enumerate() {
+            if let Some(k) = info.number(i, "breaks") {
+                animated[i] = true;
+                this.breaks.push((i, k));
+            }
+            let Some(set) = *set else { continue };
+            (animated[i], roams[i]) = (true, true);
+            this.sets.resize(this.sets.len().max(set + 1), vec![]);
+            this.sets[set].push(i);
         }
         // points are little pictures: a spark alone looks at the eye, of the many snowflakes every fourth is enough
         for p in m.prims.iter_mut().filter(|p| info.points(p.node as usize)) {
@@ -688,7 +714,7 @@ impl Model {
                 (q.texture, q.surface, q.moves, q.scroll, q.mirrors, q.out)
                     == (texture, surface, moves, scroll, mirrors, out)
                     && q.over.is_empty()
-                    && q.thing == thing
+                    && (q.thing, q.set) == (thing, sets[node])
                     && q.alpha.is_empty() != faded
                     && q.vertices.len() + vertices.len() < 60_000
             };
@@ -729,6 +755,7 @@ impl Model {
                     alpha: vec![],
                     mirrors: true,
                     thing: None,
+                    set: sets[node],
                     out,
                     bounds: vec![],
                 });
@@ -762,6 +789,7 @@ impl Model {
                 alpha,
                 mirrors,
                 thing,
+                set: sets[node],
                 over: vec![],
                 out,
                 bounds: vec![],
@@ -790,7 +818,8 @@ impl Model {
         let mut clear = vec![];
         let palettes = self.palettes(globals);
         for p in &mut self.parts {
-            if !p.shows(globals, &self.faint, seen) {
+            let away = p.set.is_some_and(|k| self.flying.get(k).is_none_or(Option::is_none));
+            if away || !p.shows(globals, &self.faint, seen) {
                 continue;
             }
             p.pose(&self.data, globals, &palettes, &self.faint, s.tick as f32 / 60., sight)?;
@@ -857,6 +886,22 @@ impl Model {
         let globals = self.around(s.tick, s.eye.into(), s.target.into());
         self.move_parts(&globals, s, &Sight::of(s, false), seen)
     }
+    /// The pieces of what was hit, `blows` ticks ago each.
+    fn pieces(&mut self, s: &mut Scene, things: &[Post], blows: &[(usize, u32)]) -> Result<Vec<u32>> {
+        self.flying = vec![None; self.sets.len()];
+        for &(k, age) in blows {
+            if let Some((set, by)) = things.get(k).and_then(|t| t.pieces)
+                && let Some(to) = self.flying.get_mut(set)
+            {
+                *to = Some((age, Vec3::new(by.x, 0., by.y)));
+            }
+        }
+        if self.flying.iter().all(Option::is_none) {
+            return Ok(vec![]);
+        }
+        let globals = self.around(s.tick, s.eye.into(), s.target.into());
+        self.move_parts(&globals, s, &Sight::of(s, false), &Seen::default())
+    }
     /// Where an arena's nodes are, seen from `eye`; and how much of each is seen.
     pub fn around(&mut self, tick: u32, eye: Vec3, target: Vec3) -> Vec<Mat4> {
         let mut nodes = self.data.nodes.clone();
@@ -874,12 +919,37 @@ impl Model {
                 }
             }
         }
+        let mut ages: Vec<u32> = vec![];
+        for (k, (age, by)) in self.flying.iter().enumerate().filter_map(|(k, f)| Some((k, (*f)?))) {
+            if let Some(clip) = self.data.clips.get(&k.to_string()) {
+                // (in the end they lie there)
+                let t = (age as f32 / 60.).min(clip.duration);
+                for ch in &clip.channels {
+                    let (a, b, f) = model::sample_index(&ch.times, t);
+                    let n = &mut nodes[ch.node];
+                    match &ch.track {
+                        Track::T(v) => n.t = v[a].lerp(v[b], f),
+                        Track::R(v) => n.r = v[a].slerp(v[b], f),
+                        Track::S(v) => n.s = v[if f < 1. { a } else { b }],
+                    }
+                }
+            }
+            ages.resize(nodes.len(), 0);
+            for &i in &self.sets[k] {
+                nodes[i].t += by;
+                ages[i] = age;
+            }
+        }
+        for &(i, _) in self.breaks.iter().filter(|b| self.broken >> b.1 & 1 != 0) {
+            nodes[i].s = Vec3::ZERO;
+        }
         let mut globals = model::rest_globals(&nodes);
         let [right, up, back] = looks(eye, target);
         let flat = Mat3::from_rotation_y(back.x.atan2(back.z));
         self.faint.resize(nodes.len(), 1.);
         for (i, e) in &self.extras {
             if !e.alpha.is_empty() {
+                let tick = ages.get(*i).copied().unwrap_or(tick);
                 self.faint[*i] = e.alpha[(tick as f32 / 60. * e.rate) as usize % e.alpha.len()];
             }
             if let Some(tilt) = e.face {
@@ -1102,7 +1172,8 @@ impl View {
             let (mut low, mut high) = (Vec3::MAX, Vec3::MIN);
             // (of a team battle's ten only two are here)
             let leaving = f.leaving.iter().map(|l| &l.0);
-            for p in f.players.iter().filter(|p| !p.gone).chain(leaving) {
+            let helps = f.help.iter().map(|h| &h.player);
+            for p in f.players.iter().filter(|p| !p.gone).chain(leaving).chain(helps) {
                 let bones = p.seen(&data.fighters);
                 self.model(p.pick % 4 + 1, data.model(g.picks[p.pick]), None)?.act(&mut s, &bones, p.floor)?;
                 let at = Vec3::new(p.pos.x, p.floor, p.pos.y);
@@ -1182,8 +1253,17 @@ impl View {
             };
             let mut seen = std::mem::take(&mut self.seen);
             seen.look(&s, aspect);
+            let (things, pieces) = (&arena.things, arena.pieces.as_ref().filter(|_| g.game.is_some()));
             let arena = self.model_on(0, &arena.file, polish, Some(arena.floor.high))?;
+            arena.broken = g.game.as_ref().map_or(0, |f| f.broken);
             let mut clear = arena.arena(&mut s, &who, &seen)?;
+            match pieces {
+                Some(file) => {
+                    let blows = g.game.as_ref().map_or(&[][..], |f| &f.blows);
+                    clear.extend(self.model(PIECES, file, None)?.pieces(&mut s, things, blows)?);
+                }
+                None => self.slots[PIECES] = None,
+            }
             self.seen = seen;
             s.meshes.extend(fighters);
             puffs(&mut s, g.game.as_ref().map_or(&[], |f| &f.puffs), &mut clear);

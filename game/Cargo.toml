@@ -18,7 +18,7 @@ game = []
 [dependencies]
 anyhow.workspace = true
 bytemuck = "1"
-glam = { version = "=0.34.3", features = ["libm", "scalar-math"] }
+glam = { version = "=0.34.3", features = ["libm", "scalar-math", "serde"] }
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 kumite_assets = { git = "https://github.com/openkumite/openkumite", branch = "main" }
 kumite_sdk = { git = "https://github.com/openkumite/openkumite", branch = "main" }

@@ -2,9 +2,10 @@ use super::*;
 use crate::{
     camera::{Camera, Shot},
     commands::{AHEAD, BACK, F, K, Now, P, Ring},
-    fight::{Doing, LIFE, Phase},
+    data::Bones,
+    fight::{Doing, LIFE, Phase, mirrored},
 };
-use glam::Vec2;
+use glam::{EulerRot, Quat, Vec2, Vec3};
 use sdk::Call;
 use std::{collections::HashMap, fs::File, io::BufReader};
 
@@ -56,7 +57,7 @@ fn close_to_walls(data: &Catalog) -> Result<()> {
             let way = Vec2::from_angle(i as f32 * std::f32::consts::TAU / 16.);
             let (mut p, mut stop) = (g.start, None);
             for _ in 0..400 {
-                (p, stop) = g.keep(p, p + way * 0.1);
+                (p, stop) = g.keep(p, p + way * 0.1, 0);
                 if stop.is_some() {
                     break;
                 }
@@ -64,7 +65,7 @@ fn close_to_walls(data: &Catalog) -> Result<()> {
             let Some(stop) = stop else { continue };
             for line in [stop.out.perp(), -stop.out.perp(), stop.out, -stop.out] {
                 let mut line = line;
-                let at = [-0.5, 0.5].map(|x| g.keep(p, p + stop.out * 0.5 + line * x).0);
+                let at = [-0.5, 0.5].map(|x| g.keep(p, p + stop.out * 0.5 + line * x, 0).0);
                 let mut c = Camera::default();
                 for _ in 0..240 {
                     let (at, mid) = (at.to_vec(), (at[0] + at[1]) * 0.5);
@@ -299,6 +300,205 @@ fn walls_and_heads() -> Result<()> {
     let Some(app) = open()? else { return Ok(()) };
     heads(&app.data);
     close_to_walls(&app.data)
+}
+/// Everybody is thrown at everything that stands by itself: they take it, and what breaks leaves its pieces.
+#[test]
+fn things_break() -> Result<()> {
+    let Some(app) = open()? else { return Ok(()) };
+    let (all, mut broke, mut hit) = (&app.data.fighters, 0, 0);
+    for arena in app.data.arenas.iter().filter(|a| !a.things.is_empty()) {
+        let ground = arena.ground()?;
+        ensure!(
+            ground.things.iter().filter(|t| t.kind == 0).all(|t| t.at.distance(ground.start) > 1.),
+            "{}: a thing at the start",
+            arena.id
+        );
+        let sets: Vec<_> = arena.things.iter().filter_map(|t| t.pieces).collect();
+        ensure!(sets.is_empty() || arena.pieces.is_some(), "{} has no pieces", arena.id);
+        for (k, t) in ground.things.iter().enumerate().filter(|t| t.1.kind == 0) {
+            let mut f = Fight::new(Mode::Watch, &[k % all.len(), (k + 1) % all.len()], Rules::default());
+            f.stand(ground.clone());
+            f.phase = Phase::Play;
+            if f.throw_at(all, 0, k) {
+                hit += 1;
+                ensure!(f.broken >> k & 1 == u64::from(t.breaks), "{} {k}", arena.id);
+                ensure!(f.blows.iter().any(|b| b.0 == k), "{} {k}: nothing to see", arena.id);
+                broke += usize::from(t.breaks);
+            }
+        }
+        println!("{}: {} things, hit {hit}, broke {broke}", arena.id, arena.things.len());
+    }
+    ensure!(broke > 20 && hit > broke, "{hit} hit, {broke} broke");
+    Ok(())
+}
+/// Who flies along a wall takes it on that side, and is not hurt as much; nearly along it nothing happens.
+#[test]
+fn walls_at_a_slant() -> Result<()> {
+    let Some(app) = open()? else { return Ok(()) };
+    let (all, mut hits) = (&app.data.fighters, [0; 4]);
+    for arena in &app.data.arenas {
+        let ground = arena.ground()?;
+        for n in 0..32 {
+            for (k, turn) in [0.2, 0.8, -0.8, 1.3].into_iter().enumerate() {
+                let mut f = Fight::new(Mode::Watch, &[n % all.len(), (n + 1) % all.len()], Rules::default());
+                f.stand(ground.clone());
+                f.phase = Phase::Play;
+                let Some(out) = f.throw_along(all, n, turn, 1. + (n % 2) as f32 * 0.2, n % 4 < 2) else { continue };
+                let life = f.players[0].hp;
+                let slants = [0x427d, 0x427e, 0x427f, 0x4280].map(|r| all[n % all.len()].reaction(r).map(|r| r.0));
+                for _ in 0..30 {
+                    f.tick(all, &Input::default());
+                    let (motion, mirrored) = f.shows(0);
+                    if slants.contains(&Some(motion)) {
+                        ensure!(life - f.players[0].hp == 5, "{} {n} {turn}: {life}", arena.id);
+                        hits[k] += 1;
+                        if hits[k] < 4 {
+                            println!("{} {n} {turn}: {motion:x} {mirrored} out {out}", arena.id);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    println!("{hits:?}");
+    ensure!(hits[1] > 100 && hits[2] > 100 && hits[1] + hits[2] > 8 * (hits[0] + hits[3]), "{hits:?}");
+    Ok(())
+}
+/// Who is thrown over an edge bursts the wall there, if it can, and what comes down with them is seen below.
+#[test]
+fn walls_burst_in_a_fall() -> Result<()> {
+    let Some(app) = open()? else { return Ok(()) };
+    let (all, mut burst, mut came) = (&app.data.fighters, 0, 0);
+    for arena in &app.data.arenas {
+        let Some(falls) = &arena.falls else { continue };
+        let ground = arena.ground()?;
+        for (n, edge) in ground.edges().into_iter().enumerate() {
+            let mut f = Fight::new(Mode::Watch, &[n % all.len(), (n + 1) % all.len()], Rules::default());
+            f.stand(ground.clone());
+            f.phase = Phase::Play;
+            if !f.throw_over(all, edge) {
+                continue;
+            }
+            let panels = ground.panel(edge.0).is_some();
+            let gone = (0..300).any(|_| f.tick(all, &Input::default()) == Event::Drop);
+            ensure!(gone, "{}: nobody falls at {}", arena.id, edge.0);
+            ensure!(f.broken.count_ones() == u32::from(panels), "{}: {:b} burst", arena.id, f.broken);
+            burst += usize::from(panels);
+            for to in &falls.to {
+                let below = app.data.arenas.iter().find(|a| a.id == *to).with_context(|| format!("no {to}"))?;
+                let mut f = f.clone();
+                f.land(all, below.ground()?, falls.damage);
+                let again = below.falls.as_ref().is_some_and(|f| f.to.contains(&arena.id));
+                let debris = below.things.iter().filter(|t| t.kind == ground::DEBRIS && !again).count();
+                ensure!(f.blows.len() == debris && f.broken == 0, "{to}: {:?}", f.blows);
+                came += debris;
+            }
+        }
+        println!("{}: {burst} burst, {came} came down", arena.id);
+    }
+    ensure!(burst > 5 && came > 5, "{burst} burst, {came} came down");
+    Ok(())
+}
+/// In a tag battle every fighter has a throw with every partner: that one comes, stays, and the other goes.
+#[test]
+fn throws_with_the_partner() -> Result<()> {
+    let Some(app) = open()? else { return Ok(()) };
+    let all = &app.data.fighters;
+    let arena = app.data.arenas.iter().find(|a| a.id == "chn").context("no arena")?;
+    let (mut own, mut others) = (0, 0);
+    for a in 0..all.len() {
+        for b in (0..all.len()).filter(|&b| b != a) {
+            let mut from: Vec<_> = all[a].paired.iter().map(|p| p.from).filter(|&n| n != 0xffff).collect();
+            from.sort_unstable();
+            from.dedup();
+            for n in from {
+                let foe = (a + b) % all.len();
+                let mut fight = Fight::new(Mode::Tag, &[a, foe, b, foe], Rules::default());
+                fight.stand(arena.ground()?);
+                fight.phase = Phase::Play;
+                fight.com = [false; 4];
+                if !fight.throw_now(all, n) {
+                    continue;
+                }
+                let names = format!("{} and {}, {n}", all[a].name, all[b].name);
+                let help = fight.help.as_ref().with_context(|| format!("{names}: nobody comes"))?;
+                let pair = help.player.doing == Doing::Throw;
+                *(if pair { &mut own } else { &mut others }) += 1;
+                let life = fight.players[1].hp;
+                let (mut most, mut changed, mut close) = (0_f32, 0, 9_f32);
+                for tick in 0..400 {
+                    // (how far one goes in a tick besides what the motion itself has: some of the disc's are cut)
+                    let hips = |p: &fight::Player| (p.seen(all)[2].1, p.motion, p.frame);
+                    let more = |p: &fight::Player, was: (Vec3, u16, u16)| {
+                        let f = p.from(all);
+                        let own =
+                            if p.motion == was.1 { f.root(was.1, p.frame).distance(f.root(was.1, was.2)) } else { 0. };
+                        p.seen(all)[2].1.distance(was.0) - own
+                    };
+                    let foe = hips(&fight.players[1]);
+                    let mate = fight.help.as_ref().map(|h| hips(&h.player));
+                    fight.tick(all, &Input::default());
+                    most = most.max(more(&fight.players[1], foe));
+                    if let (Some(was), Some(h)) = (mate, &fight.help) {
+                        most = most.max(more(&h.player, was));
+                        close = close.min(h.player.pos.distance(fight.players[1].pos));
+                    }
+                    if changed == 0 && fight.players[0].pick == 2 {
+                        changed = tick;
+                        if let Some(from) = mate {
+                            most = most.max(more(&fight.players[0], from));
+                        }
+                    }
+                }
+                let lost = life - fight.players[1].hp;
+                println!("{names}: {pair} after {changed}, {lost} lost, {close:.1} near, a step of {most:.2}");
+                ensure!(changed > 0 && fight.help.is_none(), "{names}: the partner does not stay");
+                ensure!(lost > 0, "{names} does nothing");
+                ensure!(most < 0.6, "{names}: a jump of {most}");
+            }
+        }
+    }
+    println!("{own} throws of pairs, {others} of others");
+    ensure!(own > 80 && others > 100);
+    Ok(())
+}
+/// All throws that end at a wall do so next to one, and nobody ends up in it.
+#[test]
+fn throws_at_walls() -> Result<()> {
+    let Some(app) = open()? else { return Ok(()) };
+    let all = &app.data.fighters;
+    let arena = app.data.arenas.iter().find(|a| a.id == "chn").context("no arena")?;
+    let (ground, mut count) = (arena.ground()?, 0);
+    for (id, f) in all.iter().enumerate() {
+        for n in 0..f.walled.len() {
+            let mut fight = Fight::new(Mode::Watch, &[id, (id + 1) % all.len()], Rules::default());
+            fight.stand(ground.clone());
+            fight.phase = Phase::Play;
+            let Some((did, becomes)) = fight.throw_at_wall(all, n) else {
+                let w = &f.walled[n];
+                // (the disc leaves the motions of some out)
+                let there = [w.0, w.0 + 1, w.1, w.1 + 1].iter().all(|&a| f.can(a));
+                ensure!(!there, "{} {:x}: no throw at the wall", f.name, w.0);
+                continue;
+            };
+            let others = f.walled.iter().filter(|w| w.0 == f.walled[n].0).map(|w| w.1);
+            ensure!(others.clone().any(|o| o == did), "{} {:x}: {did:x} and not {becomes:x}", f.name, f.walled[n].0);
+            count += 1;
+            let life = fight.players[1].hp;
+            for _ in 0..400 {
+                let from = fight.players.iter().map(|p| p.pos).collect::<Vec<_>>();
+                fight.tick(all, &Input::default());
+                for (p, from) in fight.players.iter().zip(from) {
+                    ensure!(ground.free(from, p.pos) == 1., "{} {did:x} goes through the wall", f.name);
+                }
+            }
+            ensure!(fight.players[1].hp < life, "{} {did:x} does nothing", f.name);
+        }
+    }
+    println!("{count} throws at walls");
+    ensure!(count > 70, "only {count}");
+    Ok(())
 }
 #[test]
 fn fights_of_four() -> Result<()> {
@@ -636,4 +836,19 @@ fn draws_end() {
     f.wins = [1, 0, 0, 0];
     f.score();
     assert_eq!((f.finished(), f.winner(), f.best()), (true, None, Some(0)));
+}
+
+#[test]
+fn mirrored_twice_is_the_same() {
+    let (pos, face) = (Vec2::new(2., -1.), Vec2::from_angle(0.7));
+    let b: Bones = std::array::from_fn(|i| {
+        let q = Quat::from_euler(EulerRot::XYZ, i as f32, 0.3 * i as f32, 1.);
+        (q, Vec3::new(i as f32 * 0.1, 1., 0.4))
+    });
+    let m = mirrored(&b, pos, face);
+    let side = |p: Vec3| (Vec2::new(p.x, p.z) - pos).perp_dot(face);
+    assert!((side(m[3].1) + side(b[9].1)).abs() < 1e-5 && (m[3].1.y - b[9].1.y).abs() < 1e-5);
+    for (a, b) in mirrored(&m, pos, face).iter().zip(&b) {
+        assert!(a.0.dot(b.0).abs() > 0.9999 && a.1.distance(b.1) < 1e-4);
+    }
 }

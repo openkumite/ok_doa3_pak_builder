@@ -27,7 +27,8 @@ the announcer's words, the pause.
   computer or to a person. Here, or online with up to four computers. **Watch**. **Sparring**.
 - **Options**: difficulty, match point, life gauge, round time; and a gallery of every motion.
 - **Tag Battle**: two teams of two, one of each at a time. All three buttons (punch, kick and guard) change the partner,
-  who gets back half of what they lost while they wait. A round is lost when both are out.
+  who gets back half of what they lost while they wait. A throw brings the partner in, and pairs who
+  know each other throw together. A round is lost when both are out.
 - **Team Battle**: up to five a side, one after the other; who wins keeps their life for the next.
 - **Theater**: every fighter's ending from the start, the opening and the staff roll. (Ein and Genra have no ending.)
 
@@ -63,13 +64,16 @@ server. The host's options count; the computer plays who is missing of four. Esc
   both sides' motions and the moment they hurt; the sounds of moves, hits and voices, the announcer, each fighter's
   song and ending; what an arena sounds like by itself; the data that hair and clothes swing with; the menus' pictures, letters, texts and most of their places, the
   profiles; how each cloth, metal and skin shines, and the pictures that slide over silk and metal; each arena's floor,
-  walls, edges, lights, fog, spray and sparks, and what lies below it.
+  walls, edges, lights, fog, spray and sparks, and what lies below it; what stands there and breaks, the windows and
+  walls that burst where one falls through, their pieces and what comes down with those who fall; throws at walls.
 - **Our own**: the camera, trees and lanterns that fade when they hide a fighter, the rules between blows, the flashes, dust and shakes (with the disc's pictures), the slow
   last blow, the mirroring floors, the finer textures of the fighters, the light on skin and from behind, the darker
   corners, the computer's play, the options' steps, how the stage select is laid out, and the fights of four.
-- **Estimated**: how early a button may be pressed, jump speeds, how long one lies, and where one lands after a fall.
-- **Left out**: breaking walls and other things that break, electric and exploding walls, the partners' throws in
-  tag battles, the story's scenes, the scenes at wins, lens flares, and the largest moving things of some stages.
+- **Estimated**: how early a button may be pressed, jump speeds, how long one lies, and where one lands after a fall
+  (what comes down with them was moved there).
+- **Not on the disc**: how the partner runs in and throws when the two have no throw of their own; a run and the
+  partner's own throw stand in.
+- **Left out**: the story's scenes, the scenes at wins, lens flares, and the largest moving things of some stages.
 
 ## The project
 

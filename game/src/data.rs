@@ -63,7 +63,15 @@ pub struct Attack {
 pub struct Pair {
     pub apart: f32,
     pub damage: Vec<u16>,
+    /// It can end at a wall: how near one must be, and where (an angle, 0x10000 a turn: ahead of who throws).
+    #[serde(default)]
+    pub wall: Option<(f32, i32)>,
 }
+/// A throw that becomes another at a wall: the action, what it becomes, how near the wall must be (0: `Pair::wall` says
+/// it), how far from it the victim is put (0: they stay), whether a wall that gives way will do, whether both turn
+/// square to it.
+#[derive(Deserialize)]
+pub struct Walled(pub u16, pub u16, pub f32, pub f32, pub bool, pub bool);
 #[derive(Deserialize)]
 pub struct Stomp {
     pub damage: Vec<u16>,
@@ -136,6 +144,14 @@ pub struct Fighter {
     pub attacks: Vec<Attack>,
     pub throws: Vec<Pair>,
     pub holds: Vec<Pair>,
+    #[serde(default)]
+    pub walled: Vec<Walled>,
+    #[serde(default)]
+    pub paired: Vec<Paired>,
+    /// As the partner of somebody they have no throw of their own with: how much further off they start, the throw they
+    /// do then, and the entry of `throws` with its damage.
+    #[serde(default)]
+    pub aid: Option<(f32, u16, usize)>,
     pub stomps: Vec<Stomp>,
     pub held: Vec<Vec<u16>>,
     pub grabs: Vec<Vec<u16>>,
@@ -165,24 +181,51 @@ impl Default for Common {
     }
 }
 
+/// A throw of a tag battle, with the partner's help.
+#[derive(Deserialize)]
+pub struct Paired {
+    /// The throw it stands for.
+    pub from: u16,
+    /// The partner's id; none: anybody.
+    pub with: Option<String>,
+    pub act: u16,
+    /// The partner's action, among the same fighter's; none: what their `aid` says.
+    pub mate: Option<u16>,
+    /// How far behind the one thrown the partner comes from.
+    pub apart: f32,
+    /// The motions of the three, for numbers the fighter's own file has nothing for.
+    motions: Option<String>,
+    /// The partner goes on with this throw of theirs.
+    pub then: Option<u16>,
+    #[serde(skip)]
+    own: OnceLock<Motions>,
+}
+/// A motion of `Fighter::paired`: its entry in the bits from 10 on.
+const PAIR: u16 = 0x8000;
+
 /// A `.mot` file; its motions are read as they are asked for.
 struct Motions {
     bytes: Vec<u8>,
     table: Vec<(u32, usize)>,
+    /// Where empty slots point to.
+    none: Option<usize>,
     read: Mutex<HashMap<u16, Option<Arc<motion::Motion>>>>,
 }
 impl Motions {
-    fn new(bytes: Vec<u8>) -> Self {
-        Self { table: motion::table(&bytes, false), bytes, read: Default::default() }
+    /// `pair`: of a throw with the partner.
+    fn new(bytes: Vec<u8>, pair: bool) -> Self {
+        let table = motion::table(&bytes, pair);
+        let none = table.first().map(|t| t.1).filter(|_| !pair);
+        Self { table, none, bytes, read: Default::default() }
     }
-    fn open(file: &str) -> Self {
-        Self::new(sdk::file(&format!("assets/{file}")).unwrap_or_default())
+    fn open(file: &str, pair: bool) -> Self {
+        Self::new(sdk::file(&format!("assets/{file}")).unwrap_or_default(), pair)
     }
     fn get(&self, n: u16) -> Option<Arc<motion::Motion>> {
         let read = || {
             let at = self.table.iter().find(|t| t.0 == u32::from(n))?.1;
             // (an empty slot points at the first motion)
-            if n != 0 && at == self.table[0].1 {
+            if n != 0 && Some(at) == self.none {
                 return None;
             }
             motion::Motion::parse(&self.bytes, at).ok().map(Arc::new)
@@ -208,16 +251,26 @@ impl Fighter {
     pub fn open(&self, read: &dyn Fn(&str) -> Result<Vec<u8>>) -> Result<()> {
         for (own, file) in [(&self.own, &self.motions), (&self.common.own, &self.common.motions)] {
             if own.get().is_none() {
-                let _ = own.set(Motions::new(read(file)?));
+                let _ = own.set(Motions::new(read(file)?, false));
+            }
+        }
+        for p in &self.paired {
+            if let (Some(file), None) = (&p.motions, p.own.get()) {
+                let _ = p.own.set(Motions::new(read(file)?, true));
             }
         }
         Ok(())
     }
     fn file(&self, n: u16) -> &Motions {
-        if n < 0x2000 {
-            self.own.get_or_init(|| Motions::open(&self.motions))
+        if n & PAIR != 0
+            && let Some(p) = self.paired.get(usize::from((n & !PAIR) >> 10))
+            && let Some(file) = &p.motions
+        {
+            p.own.get_or_init(|| Motions::open(file, true))
+        } else if n < 0x2000 {
+            self.own.get_or_init(|| Motions::open(&self.motions, false))
         } else {
-            self.common.own.get_or_init(|| Motions::open(&self.common.motions))
+            self.common.own.get_or_init(|| Motions::open(&self.common.motions, false))
         }
     }
     pub fn action(&self, n: u16) -> Action {
@@ -254,10 +307,24 @@ impl Fighter {
         self.attacks.get(usize::from(self.action(n).3))
     }
     pub fn script(&self, motion: u16) -> Option<&Script> {
-        if motion < 0x2000 { self.moves.get(&motion) } else { self.common.moves.get(&(motion & 0x3ff)) }
+        // (those of a throw with the partner have theirs in the fighter's own list)
+        let own = motion < 0x2000 || motion & PAIR != 0;
+        if own { self.moves.get(&(motion & 0x3ff)) } else { self.common.moves.get(&(motion & 0x3ff)) }
     }
     pub fn has(&self, motion: u16) -> bool {
         self.file(motion).get(motion & 0x3ff).is_some()
+    }
+    /// The motion of action `n` in throw `pair` with the partner.
+    pub fn motion(&self, n: u16, pair: Option<usize>) -> u16 {
+        let own = self.action(n).0;
+        let with = |&k: &usize| own < 0x400 && self.paired.get(k).is_some_and(|p| p.motions.is_some());
+        let there = pair.filter(with).map(|k| PAIR | (k as u16) << 10 | own);
+        there.filter(|&m| self.has(m)).unwrap_or(own)
+    }
+    /// The partner's motion that comes after `victim` in the same file: the disc names an empty one for some.
+    pub fn next_motion(&self, victim: u16) -> Option<u16> {
+        let after = |t: &&(u32, usize)| victim & PAIR != 0 && t.0 > u32::from(victim & 0x3ff);
+        self.file(victim).table.iter().filter(after).map(|t| t.0 as u16 | victim & !0x3ff).min()
     }
     /// Some commands are left whose motion the disc does not have.
     pub fn can(&self, action: u16) -> bool {
