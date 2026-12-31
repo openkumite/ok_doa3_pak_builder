@@ -617,7 +617,7 @@ impl Player {
     }
 
     /// The action a command asks for now.
-    fn choose(&self, f: &Fighter, now: &Now, ended: bool) -> Option<u16> {
+    fn choose(&self, f: &Fighter, now: &Now, opens: bool) -> Option<u16> {
         let look = |sets: &[usize], within: i16| {
             let (ago, buttons) = self.ring.press(within.min(self.since - 1))?;
             let sets = if sets.is_empty() {
@@ -662,7 +662,7 @@ impl Player {
             }
             // (the caller has looked whether one `wakes`)
             Hit => look(&[], 10).filter(hold),
-            Throw if ended => look(&[5, 16], self.frame as i16),
+            Throw if opens => look(&[5, 16], self.frame as i16),
             _ => None,
         }
     }
@@ -1717,7 +1717,7 @@ impl Fight {
         let foe = &all[b.fighter];
         let a = &self.players[i];
         let f = &all[a.fighter];
-        let ended = a.doing == Throw && a.frame + 1 >= f.length(a.motion);
+        let opens = a.doing == Throw && f.goes_on(a.action).contains(&a.frame);
         // up is held a moment before the jump: commands with up are asked as if it had begun
         let Way { way: held, age, .. } = a.ring.way();
         let jumps = a.doing == Free && held & UP != 0;
@@ -1745,12 +1745,12 @@ impl Fight {
         };
         if playing
             && (a.doing != Hit || a.wakes(all))
-            && let Some(n) = a.choose(f, &now, ended)
+            && let Some(n) = a.choose(f, &now, opens)
             && f.has(f.action(n).0)
         {
             if f.action(n).2 == state::THROW {
                 // the next part of a throw, or one for somebody who lies
-                if (ended && b.doing == Thrown) || (!ended && b.doing == Down && gap < REACH) {
+                if (opens && b.doing == Thrown) || (!opens && b.doing == Down && gap < REACH) {
                     self.throw(all, i, j, n);
                 }
             } else if a.doing != Throw {
