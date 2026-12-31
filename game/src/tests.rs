@@ -222,6 +222,7 @@ fn a_real_pak() -> Result<()> {
         _ => Some(vec![]),
     });
     let mut app = Player::open()?;
+    crate::view::left_out(&mut app)?;
     let quick = std::env::var_os("OK_DOA3_QUICK").is_some();
     if !quick {
         app.session.go(Page::Battle);
