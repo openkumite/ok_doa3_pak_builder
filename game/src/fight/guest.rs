@@ -432,7 +432,7 @@ impl Guest {
         }
         let tall = self.data.rig.bind[HEAD].w_axis.y;
         let at = |y: f32| self.position() + Vec3::Y * y * tall;
-        [0.3, 0.6, 0.95].map(|y| Sweep { from: at(y), to: at(y), radius: APART / 2. }).into()
+        [0.3, 0.6, 0.95].map(|y| Sweep { from: at(y), to: at(y), radius: 0.25 }).into()
     }
     /// The parts of the body.
     fn parts(&self) -> Vec<Sweep> {

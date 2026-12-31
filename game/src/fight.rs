@@ -11,7 +11,7 @@ use crate::{
     data::{Bones, Fighter, NONE, Paired, Reaction, Stomp, Walled, ground, op, react, state},
     ground::{DEBRIS, Ground, PANEL, Stop},
 };
-use glam::{Quat, Vec2, Vec3};
+use glam::{Quat, Vec2, Vec3, Vec3Swizzles};
 use kumite_sdk::{Input, Key, button};
 use std::{f32::consts::PI, sync::Arc};
 
@@ -22,7 +22,12 @@ const READY: u16 = 90;
 pub const RADIUS: f32 = 5.;
 /// How far two get from each other; if there are more of them.
 const FAR: [f32; 2] = [4.6, 7.];
-const APART: f32 = 0.5;
+/// Two whose bodies touch (0x9AFB0): how much of their way into each other is left, what drives them apart in a tick, at
+/// a distance of one, and its limit.
+const SHOVE: f32 = 0.26;
+const APART: [f32; 2] = [0.0003, 0.005];
+/// Farther than this from hips to hips, bodies do not touch.
+const TOUCH: f32 = 1.6;
 /// The kind of a launch (`Common::gravities`) that jumps fall like.
 const PLAIN: [f32; 4] = [0.006, 0.006, 1., 0.];
 /// A jump (0x32F9E0): the frame it leaves the floor, its ticks in the air, and how far ahead, up and back go.
@@ -299,6 +304,8 @@ pub struct Player {
     /// The arena's thing they are thrown against.
     against: Option<usize>,
     lie: u16,
+    /// How fast they are driven out of another's body.
+    out: f32,
     /// The last place that was on the floor.
     stood: Vec2,
     /// How many ticks a hit or guard lasts yet (NONE: as long as its motion).
@@ -372,6 +379,7 @@ impl Player {
             owed: vec![],
             against: None,
             lie: 0,
+            out: 0.,
             stood: pos,
             left: NONE,
             low: false,
@@ -398,6 +406,27 @@ impl Player {
         let sizes = &all[self.fighter].skeleton;
         let bones = self.from(all).bones(sizes, self.motion, self.frame, self.pos, self.floor + self.height, self.face);
         if self.mirrored { mirrored(&bones, self.pos, self.face) } else { bones }
+    }
+    /// What of them others cannot walk through (0x8B700, 0x32C4A0): standing it is upright, whatever the pose is.
+    fn body(&self, all: &[Fighter], size: f32) -> Vec<Shape> {
+        let bones = self.bones(all);
+        let upright = |k: usize, [low, high]: [f32; 2], r: f32| {
+            let at = bones[k].1;
+            (at.xz(), [at.y + low, at.y + high], r * size)
+        };
+        let round = |k: usize, up: f32, r: f32| {
+            let at = bones[k].1 + bones[k].0 * (Vec3::Y * up);
+            (at.xz(), [at.y; 2], r * size)
+        };
+        // (the hips' and the neck's)
+        let (hips, neck) = (|r| upright(2, [-1.8, 0.85], r), |r| upright(1, [-1.4, 0.45], r));
+        match self.doing {
+            Free | Land | Win => vec![hips(0.2), neck(0.325)],
+            Jump | JumpAttack => vec![hips(0.3)],
+            Attack | Grab | Stomp => vec![hips(0.2)],
+            Hit | Fall | Down | Rise => vec![round(2, -0.35, 0.25), round(0, -0.1, 0.3), round(1, 0.1, 0.2)],
+            _ => vec![hips(0.2), neck(0.25)],
+        }
     }
     /// The bones as they are seen: from the last motion over into this one.
     pub fn seen(&self, all: &[Fighter]) -> Bones {
@@ -1588,16 +1617,36 @@ impl Fight {
     fn space(&mut self, all: &[Fighter]) {
         let n = self.players.len();
         let tied = |p: &Player| matches!(p.doing, Throw | Thrown);
+        let mut touching: Vec<(usize, usize, Vec2)> = vec![];
+        let own: Vec<_> = self.players.iter().map(|p| p.pos).collect();
+        for (i, j) in (0..n).flat_map(|i| (i + 1..n).map(move |j| (i, j))) {
+            let (a, b) = (&self.players[i], &self.players[j]);
+            let free = !tied(a) && !tied(b) && !(a.gone || b.gone);
+            let stamps = (a.doing == Stomp && b.doing == Down) || (b.doing == Stomp && a.doing == Down);
+            if free && !stamps && own[i].distance(own[j]) < TOUCH && {
+                // (who touches already is driven out farther than where it began)
+                let size = if a.out > 0. && b.out > 0. { 1. } else { 0.8 };
+                meet(&a.body(all, size), &b.body(all, size))
+            } {
+                touching.push((i, j, (b.stood - a.stood).normalize_or(self.line)));
+            }
+        }
+        for (i, p) in self.players.iter_mut().enumerate() {
+            if !touching.iter().any(|t| t.0 == i || t.1 == i) {
+                p.out = 0.;
+            }
+        }
+        for &(i, j, to) in &touching {
+            let (a, b) = (&self.players[i], &self.players[j]);
+            let more = APART[0] / own[i].distance(own[j]).max(0.01);
+            let (by, out) = shoved([a, b], [own[i], own[j]], to, more.min(APART[1]));
+            for (k, i) in [i, j].into_iter().enumerate() {
+                (self.players[i].pos, self.players[i].out) = (self.players[i].pos + by[k], out[k]);
+            }
+        }
         for (i, j) in (0..n).flat_map(|i| (i + 1..n).map(move |j| (i, j))) {
             let (a, b) = (&self.players[i], &self.players[j]);
             let (mut p, mut q) = (a.pos, b.pos);
-            let over = (a.height - b.height).abs() > 0.8;
-            if !over && !tied(a) && !tied(b) && a.doing != Down && b.doing != Down {
-                let axis = (q - p).normalize_or(self.line);
-                let push = (APART - p.distance(q)).max(0.) * 0.5;
-                p -= axis * push;
-                q += axis * push;
-            }
             // nobody leaves the picture or the ring; one held by another is moved with them
             if n == 2 || (a.hp > 0 && b.hp > 0) {
                 let far = FAR[usize::from(n > 2)];
@@ -1615,8 +1664,17 @@ impl Fight {
         let stops: Vec<_> = self.players.iter().zip(&kept).map(|(p, k)| k.1.map(|s| (s, p.pos - p.stood))).collect();
         let back: Vec<_> = self.players.iter().zip(&kept).map(|(p, k)| k.0 - p.pos).collect();
         let pairs: Vec<_> = self.players.iter().map(|p| tied(p) && tied(&self.players[p.foe])).collect();
+        // (one with the back to a wall is not walked into)
+        for &(i, j, to) in &touching {
+            for (i, j, to) in [(i, j, to), (j, i, -to)] {
+                self.players[j].pos += to * back[i].dot(to).max(0.);
+            }
+        }
         for (i, p) in self.players.iter_mut().enumerate() {
             p.pos += back[i];
+            if touching.iter().any(|t| t.0 == i || t.1 == i) {
+                p.pos = keep(p.pos, p.stood).0;
+            }
             if pairs[i] {
                 // (both by what the one of them needs who needs more)
                 let (first, other) = (back[i.min(p.foe)], back[i.max(p.foe)]);
@@ -2738,6 +2796,49 @@ pub fn caught(f: &Fighter, action: u16, kind: i16) -> Option<u16> {
     })
 }
 
+/// One of a body's shapes: its place, from where to where it stands up, how thick it is.
+type Shape = (Vec2, [f32; 2], f32);
+
+/// Whether two bodies touch.
+fn meet(a: &[Shape], b: &[Shape]) -> bool {
+    a.iter().any(|&(p, [low, high], r)| {
+        b.iter().any(|&(q, [from, to], s)| {
+            let gap = (low - to).max(from - high).max(0.);
+            p.distance_squared(q) + gap * gap < (r + s) * (r + s)
+        })
+    })
+}
+
+/// What becomes of the ways of two who touch, `to`: from the first to the second. How far each is moved besides, and how
+/// fast they are driven apart now.
+fn shoved(both: [&Player; 2], at: [Vec2; 2], to: Vec2, more: f32) -> ([Vec2; 2], [f32; 2]) {
+    let strikes = |p: &Player| matches!(p.doing, Attack | JumpAttack | Stomp);
+    let into: [f32; 2] = [0, 1].map(|k| (at[k] - both[k].stood).dot([to, -to][k]).max(0.));
+    // (a blow comes through, but not through a guard)
+    let part = [0, 1].map(|k| if strikes(both[k]) && both[1 - k].doing != Blocked { 1. } else { SHOVE });
+    // who gives way to whom
+    let firm = both.map(|p| match p.doing {
+        Jump | JumpAttack | Fall => 2,
+        Attack | Stomp | Blocked => 1,
+        Down => -1,
+        _ => 0,
+    });
+    let out = both.map(|p| p.out + more);
+    // what each gets from the other, away from them
+    let push = [0, 1].map(|k| into[1 - k] * part[1 - k] + out[k]);
+    let by = [0, 1].map(|k| {
+        let mut back = into[k] * (1. - part[k]);
+        if firm[k] <= firm[1 - k] {
+            back += push[k];
+        }
+        if firm[k] < firm[1 - k] {
+            back += push[1 - k];
+        }
+        [-to, to][k] * back
+    });
+    (by, out)
+}
+
 /// The spheres of the limbs of list `parts`: where and how thick.
 fn limbs(f: &Fighter, bones: &Bones, parts: usize) -> Vec<(Vec3, f32)> {
     let list = f.parts.get(parts).filter(|p| !p.is_empty()).or_else(|| f.parts.get(1));
@@ -2781,6 +2882,35 @@ fn touch(all: &[Fighter], a: &Player, b: &Player, parts: usize) -> Option<Vec3> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bodies_push_each_other() {
+        let at = |x: f32| (Vec2::new(x, 0.), [0., 1.8], 0.26);
+        assert!(meet(&[at(0.)], &[at(0.5)]) && !meet(&[at(0.)], &[at(0.53)]));
+        // over a head there is nobody
+        assert!(!meet(&[at(0.)], &[(Vec2::ZERO, [2.4, 3.], 0.26)]));
+
+        let mut both = [0., 0.5].map(|x| {
+            let mut p = Player::new(0, 0, 0, Vec2::new(x, 0.));
+            p.stood = p.pos;
+            p
+        });
+        let ways = |both: &[Player; 2], step: f32| {
+            let at = [Vec2::new(step, 0.), both[1].pos];
+            shoved([&both[0], &both[1]], at, Vec2::X, 0.).0.map(|v| v.x)
+        };
+        // walking, both go on together, slower
+        (both[0].doing, both[1].doing) = (Free, Free);
+        let [a, b] = ways(&both, 0.1);
+        assert!((0.1 + a - 0.1 * SHOVE).abs() < 1e-6 && (b - 0.1 * SHOVE).abs() < 1e-6);
+        // a blow drives the other back
+        both[0].doing = Attack;
+        let [a, b] = ways(&both, 0.1);
+        assert!(a.abs() < 1e-6 && (b - 0.1).abs() < 1e-6);
+        // where they go apart nobody is held
+        both[0].doing = Free;
+        assert_eq!(ways(&both, -0.1), [0., 0.]);
+    }
 
     #[test]
     fn the_side_and_the_height_choose_the_reaction() {
