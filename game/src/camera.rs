@@ -19,6 +19,8 @@ pub struct Camera {
     /// How far it has gone round the two, from beside them.
     turn: f32,
     set: bool,
+    /// It shows a winner.
+    alone: bool,
 }
 
 /// What it is to show.
@@ -26,6 +28,8 @@ pub struct Shot {
     /// All of them, on the floor, and the middle between the two farthest apart.
     pub at: Vec<Vec2>,
     pub mid: Vec2,
+    /// It is of one alone, whose face is to be seen: these others are not to stand before them.
+    pub alone: Option<Vec<Vec2>>,
     /// From the left of the picture to the right.
     pub line: Vec2,
     /// The floor between them, and what of them is lowest and highest over it.
@@ -44,6 +48,10 @@ impl Camera {
         self.set = false;
     }
     pub fn follow(&mut self, s: &Shot, ground: Option<&Ground>) {
+        // (to a winner at once: on the way round them it would be too near)
+        if s.alone.is_some() != self.alone {
+            (self.alone, self.set) = (s.alone.is_some(), false);
+        }
         let mid = s.mid;
         let rise = (s.top - 1.8).max(0.);
         let gap = 2. * s.at.iter().map(|p| p.distance(mid)).fold(0., f32::max);
@@ -61,6 +69,11 @@ impl Camera {
         // (from the other side they look as good, from behind one of them they do not)
         let cost = |t: &f32| {
             let off = (t - s.turn).abs();
+            if let Some(others) = &s.alone {
+                let to = out(*t);
+                let before = |p: &&Vec2| (**p - mid).dot(to) > 0. && (**p - mid).perp_dot(to).abs() < 0.7;
+                return (0.8 - free(*t)).max(0.) * 12. + off * 2. + others.iter().filter(before).count() as f32 * 3.;
+            }
             (0.8 - free(*t)).max(0.) * 8.
                 + off.min(PI - off).abs() * 0.5
                 + (t - self.turn).abs() * 0.4
@@ -78,7 +91,8 @@ impl Camera {
         let eye = Vec3::new(eye.x, up.max(ground.map_or(0., |g| g.height(eye)) + 0.35), eye.y);
         // (the highest is in the picture, unless it is too near for both that and the lowest)
         let half = eye.distance(Vec3::new(mid.x, eye.y, mid.y)) * (FOV * 0.5).tan();
-        let looks = (HIGH + 0.6 * rise).max((s.top - half * 0.9).min((s.low + s.top) * 0.5));
+        let most = if s.alone.is_some() { s.top } else { (s.low + s.top) * 0.5 };
+        let looks = (HIGH + 0.6 * rise).max((s.top - half * 0.9).min(most));
         let target = Vec3::new(mid.x, s.floor + looks, mid.y);
         let eye = eye + Vec3::Y * (looks - HIGH - 0.6 * rise) * 0.5;
         if self.set {
@@ -130,6 +144,7 @@ mod tests {
     fn both_are_in_the_picture() {
         let shot = |gap: f32| Shot {
             mid: Vec2::ZERO,
+            alone: None,
             at: vec![Vec2::new(-gap / 2., 0.), Vec2::new(gap / 2., 0.)],
             line: Vec2::X,
             floor: 2.,
@@ -161,5 +176,30 @@ mod tests {
         }
         // half the picture at 16:9 is wider than half the gap
         assert!((c.eye.z * (FOV / 2.).tan() * 16. / 9.) > 2.3 + 0.5);
+    }
+
+    #[test]
+    fn a_winner_is_seen_from_the_front_past_a_partner() {
+        let shot = |others: Vec<Vec2>| Shot {
+            at: vec![Vec2::ZERO],
+            mid: Vec2::ZERO,
+            alone: Some(others),
+            line: Vec2::X,
+            floor: 0.,
+            low: 0.,
+            top: 1.7,
+            turn: 0.35,
+            zoom: 0.75,
+            high: 0.,
+        };
+        let eye = |others| {
+            let mut c = Camera { turn: 3., ..Default::default() };
+            c.follow(&shot(others), None);
+            Vec2::new(c.eye.x, c.eye.z).normalize()
+        };
+        let front = Vec2::from_angle(0.35).rotate(Vec2::Y);
+        assert!(eye(vec![]).dot(front) > 0.99 && eye(vec![front * -1.]).dot(front) > 0.99);
+        let past = eye(vec![front]);
+        assert!(past.perp_dot(front).abs() >= 0.7 && past.dot(front) > 0.5, "{past}");
     }
 }

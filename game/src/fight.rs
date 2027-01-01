@@ -2275,6 +2275,7 @@ impl Fight {
         let high = |p: &Player| p.bones(all).iter().map(|b| b.1.y).fold(f32::MIN, f32::max) + 0.1;
         let mut s = Shot {
             mid,
+            alone: None,
             at: shown.iter().map(|p| p.pos).collect(),
             line: self.line,
             floor,
@@ -2308,10 +2309,9 @@ impl Fight {
                     let from = w.face.perp();
                     (s.mid, s.at, s.line, s.turn, s.zoom) = (w.pos, vec![w.pos], -from, 0.35, 0.75);
                     s.floor = w.floor;
-                    s.top = head(w) - w.floor;
-                    if w.frame == 0 {
-                        self.camera.cut();
-                    }
+                    let others = self.players.iter().filter(|p| !p.gone && p.hp > 0 && p.pos != w.pos);
+                    s.alone = Some(others.map(|p| p.pos).collect());
+                    s.top = head(w) - w.floor + 0.2;
                 }
             }
             Phase::Result(_) => (s.zoom, s.high) = (0.8, -0.35),

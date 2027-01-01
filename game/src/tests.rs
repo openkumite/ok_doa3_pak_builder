@@ -71,6 +71,7 @@ fn close_to_walls(data: &Catalog) -> Result<()> {
                     let (at, mid) = (at.to_vec(), (at[0] + at[1]) * 0.5);
                     c.follow(
                         &Shot {
+                            alone: None,
                             at,
                             mid,
                             line,
