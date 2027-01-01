@@ -89,6 +89,14 @@ pub struct Stomp {
 pub struct Script(pub Vec<[u16; 3]>, pub Vec<[u16; 2]>, pub Vec<[u16; 3]>);
 /// The converter's `KEPT` ops.
 pub mod op {
+    /// From here the motion goes on from another frame of it (1: the first), again and again.
+    pub const AGAIN: u16 = 0;
+    /// The next motion has the other foot ahead: left and right change places in it.
+    pub const FOOT: u16 = 0xa;
+    /// They do in this one.
+    pub const TURN: u16 = 0x33;
+    /// Where it starts: it has left and right as the last one had; with the second that is how they stand from then on.
+    pub const STAYS: [u16; 2] = [0x1e, 0x69];
     /// A string can go on from here (two kinds), until ..
     pub const OPEN: [u16; 2] = [9, 0x39];
     pub const SHUT: u16 = 0x3a;
@@ -117,6 +125,10 @@ impl Script {
     /// The frames where `op` is, with its number.
     pub fn of(&self, op: u16) -> impl Iterator<Item = (u16, u16)> + '_ {
         self.2.iter().filter(move |o| o[1] == op).map(|o| (o[0], o[2]))
+    }
+    /// Whether `op` was there an odd number of times up to `frame`.
+    fn odd(&self, op: u16, frame: u16) -> bool {
+        self.of(op).filter(|o| o.0 <= frame).count() % 2 == 1
     }
 }
 
@@ -386,6 +398,15 @@ impl Fighter {
         // (those of a throw with the partner have theirs in the fighter's own list)
         let own = motion < 0x2000 || motion & PAIR != 0;
         if own { self.moves.get(&(motion & 0x3ff)) } else { self.common.moves.get(&(motion & 0x3ff)) }
+    }
+    /// Whether left and right have changed places by `frame` of a motion, by what its script says with `op`.
+    pub fn changed(&self, motion: u16, op: u16, frame: u16) -> bool {
+        self.script(motion).is_some_and(|s| s.odd(op, frame))
+    }
+    /// Where a motion that is played again and again turns back, and the frame it goes on with.
+    pub fn again(&self, motion: u16) -> (u16, u16) {
+        let said = self.script(motion).and_then(|s| s.of(op::AGAIN).next());
+        said.map_or((self.length(motion), self.begin(motion)), |(from, to)| (from.max(1), to.saturating_sub(1)))
     }
     pub fn has(&self, motion: u16) -> bool {
         self.shown(motion, 0).1.is_some()

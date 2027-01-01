@@ -340,8 +340,10 @@ pub struct Player {
     slammed: bool,
     /// They have leaned at a wall since they were last free, or were thrown.
     leaned: bool,
-    /// The motion is played with left and right changed: many moves end as the stance's mirror, and one goes on so.
+    /// The motion is played with left and right changed: after many moves the other foot is ahead.
     mirrored: bool,
+    /// They stood with the other foot ahead when it began.
+    other: bool,
     /// Where the last blow met them.
     met: Vec2,
     /// Whose file the motion is from, when it is not their own: who throws has the victim's motions too.
@@ -476,6 +478,7 @@ impl Player {
             slammed: false,
             leaned: false,
             mirrored: false,
+            other: false,
             met: pos,
             lent: None,
         }
@@ -499,7 +502,25 @@ impl Player {
     pub fn bones(&self, all: &[Fighter]) -> Bones {
         let sizes = &all[self.fighter].skeleton;
         let bones = self.from(all).bones(sizes, self.motion, self.frame, self.pos, self.floor + self.height, self.face);
-        if self.mirrored { mirrored(&bones, self.pos, self.face) } else { bones }
+        if self.turned(all) { mirrored(&bones, self.pos, self.face) } else { bones }
+    }
+    /// Whether left and right have changed places now.
+    fn turned(&self, all: &[Fighter]) -> bool {
+        self.mirrored != self.from(all).changed(self.motion, op::TURN, self.frame)
+    }
+    /// Whether the next motion begins with the other foot ahead.
+    fn foot(&self, all: &[Fighter]) -> bool {
+        self.other != self.from(all).changed(self.motion, op::FOOT, self.frame)
+    }
+    /// How they stand when `motion` of theirs begins now, and whether it has left and right changed (0x8A5AC .. 0x8A6D1).
+    fn side(&self, all: &[Fighter], motion: u16) -> (bool, bool) {
+        let stays = |k: usize| all[self.fighter].script(motion).is_some_and(|s| s.of(op::STAYS[k]).next().is_some());
+        let (foot, now) = (self.foot(all), self.turned(all));
+        if stays(1) { (now, now) } else { (foot, if stays(0) { now } else { foot }) }
+    }
+    /// The motion they are in begins with this side.
+    fn sides(&mut self, other: bool) {
+        (self.other, self.mirrored) = (other, other);
     }
     /// What of them others cannot walk through (0x8B700, 0x32C4A0): standing it is upright, whatever the pose is.
     fn body(&self, all: &[Fighter], size: f32) -> Vec<Shape> {
@@ -600,7 +621,10 @@ impl Player {
         let mut g = was.unwrap_or_else(|| Gaze::of(head, chest));
         if let Some(mut held) = looks {
             // (the disc also has everybody's chin down by up to 15 degrees: then nobody looks in the other's eyes)
-            let [down, up, left, right, _, _, _, roll] = all[self.fighter].head.0.map(f32::from);
+            let [down, up, mut left, mut right, _, _, _, roll] = all[self.fighter].head.0.map(f32::from);
+            if self.turned(all) {
+                (left, right) = (-right, -left);
+            }
             let way = at - Self::sight(&bones);
             // from the chest on; somebody behind them is looked at over the shoulder it went to first
             let mut to = wrap(way.x.atan2(way.z) - chest[0]);
@@ -638,11 +662,11 @@ impl Player {
     }
     fn play(&mut self, all: &[Fighter], doing: Doing, motion: u16) {
         self.was = Some(self.seen(all));
+        // (how they show themselves has its own cameras)
+        (self.other, self.mirrored) = if doing == Win { (false, false) } else { self.side(all, motion) };
         self.lent = None;
         self.left = NONE;
         self.slammed = false;
-        // (what one does of their own goes on as they stand)
-        self.mirrored &= matches!(doing, Free | Step | Attack | Jump | JumpAttack | Land | Grab | Hold | Stomp | Throw);
         (self.pace, self.part, self.still, self.heard) = (1., 0., 0, -1);
         self.fresh = 0;
         self.doing = doing;
@@ -754,7 +778,11 @@ impl Player {
         let flat = |v: Vec3| Vec2::new(v.x, v.z).normalize_or(Vec2::Y);
         let look = |b: &Bones| ((b[2].0 * Vec3::Z).y, flat(b[0].1 - b[2].1));
         let (up, along) = look(&now);
-        let of = |a: u16| look(&f.bones(&f.skeleton, f.action(a).0, 0, Vec2::ZERO, 0., Vec2::Y));
+        let of = |a: u16| {
+            let motion = f.action(a).0;
+            let (up, along) = look(&f.bones(&f.skeleton, motion, 0, Vec2::ZERO, 0., Vec2::Y));
+            (up, if self.side(all, motion).1 { along * Vec2::new(-1., 1.) } else { along })
+        };
         let near = |a: &u16| {
             let (u, w) = of(*a);
             // the head's side as the face has it now
@@ -893,11 +921,12 @@ impl Player {
         let length = f.length(self.motion);
         if self.frame < length && self.frame != last {
             let (a, b) = (f.root(self.motion, last), f.root(self.motion, self.frame));
-            let side = if self.mirrored { a.x - b.x } else { b.x - a.x };
+            let side = if self.turned(all) { a.x - b.x } else { b.x - a.x };
             self.pos += ground(self.face, side, b.z - a.z);
         }
+        let (turns, to) = if self.looped() { f.again(self.motion) } else { (length, 0) };
         let over = if self.left == NONE {
-            self.frame >= length
+            self.frame >= turns.min(length)
         } else {
             self.left = self.left.saturating_sub(1);
             self.left == 0
@@ -907,9 +936,9 @@ impl Player {
             if self.doing == Free && f.action(self.action).1 == common::SETTLES.0 {
                 self.act(all, Free, common::SETTLES.1);
             } else {
-                self.frame = length - 1;
+                self.frame = turns.min(length) - 1;
                 let was = self.seen(all);
-                (self.frame, self.heard) = (f.begin(self.motion), -1);
+                (self.frame, self.heard) = (to, i32::from(to) - 1);
                 // (Brad Wong's and Leifang's stances do not end as they begin)
                 if was.iter().zip(&self.bones(all)).any(|(a, b)| a.1.distance(b.1) > 0.15) {
                     (self.was, self.fresh) = (Some(was), 0);
@@ -976,15 +1005,8 @@ impl Player {
     }
     fn settle(&mut self, all: &[Fighter], toward: Vec2) {
         let low = self.from(all).root(self.motion, self.frame).y < 0.6 && self.ring.held() & DOWN != 0;
-        let now = self.bones(all);
         self.act(all, Free, if low { common::CROUCH[0] } else { common::STANCE });
         (self.face, self.juggled, self.lie, self.stun) = (toward, 0, 0, None);
-        // with the foot ahead that is ahead already
-        let off = [false, true].map(|m| {
-            self.mirrored = m;
-            self.bones(all).iter().zip(&now).map(|(a, b)| a.1.distance_squared(b.1)).sum::<f32>()
-        });
-        self.mirrored = off[1] < off[0];
     }
     fn stand(&mut self, all: &[Fighter], toward: Vec2, danger: bool, gap: f32) {
         self.face = toward;
@@ -996,9 +1018,9 @@ impl Player {
         } else if way & UP != 0 && age > if way == UP { 5 } else { 3 } {
             // (a guard button that comes a little later makes it a high hold)
             let k = if ahead { 0 } else { 1 + usize::from(back) };
-            self.act(all, Jump, common::JUMP[k]);
             // (the disc's motions of the other two are the stance: they never got their own)
             self.play(all, Jump, all[self.fighter].action(common::JUMP[1]).0);
+            self.action = common::JUMP[k];
             self.rise = PLAIN[0] * AIR * 0.5 - 1e-4;
             (self.drift, self.pull) = (self.face * (AWAY[k] / AIR), PLAIN);
         } else if way & DOWN != 0 {
@@ -1016,7 +1038,8 @@ impl Player {
             self.go(all, Free, common::WALK[usize::from(back)]);
         } else if way == 0 && age == 1 && lasted < 7 && (last == UP || last == DOWN) {
             // (up is into the picture, whichever way they look)
-            self.act(all, Step, common::SIDE[usize::from(((last == DOWN) == self.right) != self.mirrored)]);
+            let left = ((last == DOWN) == self.right) != self.foot(all);
+            self.act(all, Step, common::SIDE[usize::from(left)]);
         } else if (self.doing, self.action) != (Free, common::SETTLES.1) {
             self.go(all, Free, common::STANCE);
         }
@@ -1648,7 +1671,7 @@ impl Fight {
         (p.rise, p.drift, p.pull) = (0., Vec2::ZERO, PLAIN);
         // (it goes on to the side one came from)
         let on = g.root(r.0, g.length(r.0) / 2).x - g.root(r.0, 0).x;
-        p.mirrored = slant && ground(p.face, on, 0.).dot(way) < 0.;
+        p.sides(slant && ground(p.face, on, 0.).dot(way) < 0.);
         self.shake = SHAKE;
         if over {
             (p.rise, p.drift) = (0.06, stop.out * -0.055);
@@ -2038,7 +2061,7 @@ impl Fight {
     /// `pair`: with the motions of this one of the fighter's throws with partners.
     fn throws(&mut self, all: &[Fighter], i: usize, j: usize, action: u16, pair: Option<usize>) -> bool {
         let f = &all[self.players[i].fighter];
-        let (wall, alone) = (self.walled(all, i, j, action, pair), pair.is_none());
+        let wall = self.walled(all, i, j, action, pair);
         let action = wall.as_ref().map_or(action, |w| w.0.1);
         let what = f.action(action);
         let list = if what.2 == state::HELD { &f.holds } else { &f.throws };
@@ -2060,15 +2083,13 @@ impl Fight {
             // (what lay at an angle to the wall before is square to it now)
             a.face = Vec2::from_angle(way.angle_to(-stop.out)).rotate(a.face);
         }
-        // (at a wall and with the partner they are placed as the disc has it)
-        a.mirrored &= wall.is_none() && alone;
-        b.mirrored = a.mirrored;
+        // both motions are in the attacker's space, and with the same side to the left
         let side = if a.mirrored { -1. } else { 1. };
-        // both motions are in the attacker's space
         let place = a.pos - ground(a.face, side * f.root(a.motion, 0).x, f.root(a.motion, 0).z);
         b.was = Some(b.seen(all));
         (b.lent, b.doing, b.action, b.motion, b.frame, b.fresh) =
             (Some(a.fighter), Thrown, NONE, victim, f.begin(victim), 0);
+        b.sides(a.mirrored);
         b.leaned = true;
         let root = f.root(victim, 0);
         b.face = a.face;
@@ -2132,6 +2153,7 @@ impl Fight {
                 let Some(motion) = motion.or_else(|| f.next_motion(b.motion)) else { return true };
                 mate.play(all, Throw, motion);
                 (mate.lent, mate.frame) = (Some(lent), f.begin(motion));
+                mate.sides(a.mirrored);
                 // (where they come from is in the second frame: the first is of nothing)
                 mate.advance(all, a.face, false, 0.);
                 None
@@ -2143,7 +2165,8 @@ impl Fight {
                 let [from, to] = [0, ticks].map(|n| f.root(b.motion, n));
                 let [mine, theirs] = [act, act + 1].map(|n| g.root(g.motion(n, None), 0));
                 let apart = g.throws.get(usize::from(g.action(act).3)).map_or(1., |t| t.apart);
-                let to = b.pos + ground(a.face, to.x - from.x, to.z - from.z)
+                let side = if a.mirrored { -1. } else { 1. };
+                let to = b.pos + ground(a.face, side * (to.x - from.x), to.z - from.z)
                     - ground(a.face, theirs.x - mine.x, theirs.z - mine.z + apart);
                 mate.act(all, Step, common::RUN);
                 Some(((to - mate.pos) / f32::from(ticks), ticks))
@@ -2194,6 +2217,9 @@ impl Fight {
             return;
         }
         if ends {
+            // (their place is that of the throw as it is)
+            let p = &mut self.players[i];
+            p.other ^= p.foot(all);
             if let Some((_, act, row)) = g.aid
                 && self.throw(all, i, j, act)
                 && let Some(t) = g.throws.get(row)
@@ -2227,7 +2253,8 @@ impl Fight {
         let what = f.action(action);
         let (reach, turn) = if what.2 == state::HELD { &f.holds } else { &f.throws }.get(usize::from(what.3))?.wall?;
         let turn = turn as f32 / 32768. * PI;
-        let way = ground(a.face, turn.sin(), turn.cos());
+        let side = if a.side(all, f.motion(action, pair)).1 { -1. } else { 1. };
+        let way = ground(a.face, side * turn.sin(), turn.cos());
         let (far, stop) = g.ahead(b.pos, way, reach, self.broken)?;
         // (0x1555: not a glancing one; and nothing to be thrown at where one would fall)
         if way.dot(-stop.out) < 0.866 || (stop.edge() && g.falls.is_some()) {
@@ -2349,7 +2376,8 @@ impl Fight {
         let p = &mut self.players[j];
         if blow.guarded {
             p.react(all, Blocked, blow.reaction, blow.ticks);
-            (p.low, p.face, p.countered, p.mirrored) = (blow.low, -a.face, false, blow.mirrored);
+            (p.low, p.face, p.countered) = (blow.low, -a.face, false);
+            p.sides(blow.mirrored);
             self.puff(Fx::Guard, at);
             return none;
         }
@@ -2369,7 +2397,7 @@ impl Fight {
         if blow.theirs {
             (p.lent, p.frame) = (Some(a.fighter), from.begin(r.0));
         }
-        p.mirrored = blow.mirrored;
+        p.sides(blow.mirrored);
         p.met = p.pos;
         p.stun = (r.1 == state::STUN).then_some((blow.stun.0, blow.stun.1, if r.2 == 255 { 7 } else { r.2.into() }));
         p.face = if blow.behind { a.face } else { -a.face };
@@ -3239,15 +3267,16 @@ fn blow(all: &[Fighter], a: &Player, b: &Player, hp: Option<u16>) -> Option<Blow
     let attack = f.attack(a.action)?;
     let back = usize::from(a.face.dot(b.face) > 0.3);
     let hips = b.from(all).root(b.motion, b.frame).y;
+    // whether the blow comes from the side that is the left one of who does not stand with the other foot ahead
+    let left = (attack.side != 0).then(|| (attack.side == 1) != a.turned(all));
+    let foot = b.foot(all);
     // (the reaction, whether it is the attacker's, and whether it is mirrored)
     let reaction = |k: usize| {
-        // (a mirrored attack comes from the other side, and so does any for one who stands mirrored)
-        let side = if attack.side != 0 && a.mirrored != b.mirrored { 3 - attack.side } else { attack.side };
-        let id = sided(*attack.reactions.get(k)?, k, side, b.height + hips);
+        let id = sided(*attack.reactions.get(k)?, k, left.map(|l| l != foot), b.height + hips);
         let theirs = id >= react::THEIRS;
         let r = if theirs { f } else { g }.reaction(id)?;
-        let turned = r.4 && id >= react::PAIRS && side == 2;
-        Some((r, theirs, if theirs { a.mirrored } else { turned != b.mirrored }))
+        let turns = left.filter(|_| r.4 && id >= react::PAIRS);
+        Some((r, theirs, turns.map_or(foot, |l| !l)))
     };
     // how long the attacker is busy yet
     let [_, active, recovery, ..] = f.frames(a.action);
@@ -3316,7 +3345,7 @@ fn blow(all: &[Fighter], a: &Player, b: &Player, hp: Option<u16>) -> Option<Blow
     if !whose(r.1).has(r.0.0)
         && let Some(o) = g.reaction(common::FALLS[usize::from(air)])
     {
-        r = (if r.0.3 == 255 { o } else { Reaction(o.0, r.0.1, r.0.2, r.0.3, false) }, false, b.mirrored);
+        r = (if r.0.3 == 255 { o } else { Reaction(o.0, r.0.1, r.0.2, r.0.3, false) }, false, r.2);
     }
     let hit = of(r);
     let (r, h) = (r.0, whose(r.1));
@@ -3347,15 +3376,16 @@ fn blow(all: &[Fighter], a: &Player, b: &Player, hp: Option<u16>) -> Option<Blow
     Some(Blow { ticks, guarded: false, damage, stun: (sum, high), launch, ..hit })
 }
 
-/// Which reaction it is for a blow from `side` that finds the other's hips so `high`; `k`: its place in the attack's list
+/// Which reaction it is for a blow that finds the other's hips so `high`; `left`: whether it comes from the left of how
+/// they stand, if from a side; `k`: its place in the attack's list
 /// (0xB0050, 0xB3DB0).
-fn sided(id: u16, k: usize, side: u8, high: f32) -> u16 {
+fn sided(id: u16, k: usize, left: Option<bool>, high: f32) -> u16 {
     let behind = k == react::AIR + 1;
     match id {
         // near the floor there is no room for the whole fall
         0x4180 | 0x4181 if k >= react::AIR && high <= 0.4 => 0x4182 + u16::from(behind),
         0x41a6 | 0x41a7 if k >= react::AIR && high <= 0.8 => 0x41a8 + u16::from(behind),
-        ..react::PAIRS => id + u16::from(side == if matches!(k, 1 | 4 | 6 | 9) { 1 } else { 2 }),
+        ..react::PAIRS => id + u16::from(left == Some(matches!(k, 1 | 4 | 6 | 9))),
         _ => id,
     }
 }
@@ -3493,6 +3523,114 @@ fn touch(all: &[Fighter], a: &Player, b: &Player, parts: usize) -> Option<Vec3> 
 mod tests {
     use super::*;
 
+    /// After a move, and after the next of a string, one stands with the foot ahead that is there when it ends.
+    #[test]
+    fn the_foot_ahead_stays() -> anyhow::Result<()> {
+        let Some(app) = crate::tests::open()? else { return Ok(()) };
+        let all = &app.data.fighters;
+        // moves where it makes a difference, and those the scripts are right about; then the same of strings
+        let mut count = [[0; 2]; 2];
+        for (i, f) in all.iter().enumerate() {
+            let mut ends = |mut p: Player, string: bool| {
+                p.frame = f.length(p.motion) - 1;
+                let end = p.bones(all);
+                let look = (end[2].0 * Vec3::Z).xz().dot(p.face);
+                if end[2].1.y < LOW + 0.1 || look.abs() < 0.3 {
+                    return;
+                }
+                // how far the feet are from there in the stance, on either side
+                let far = [false, true].map(|side| {
+                    let mut q = p.clone();
+                    q.act(all, Free, common::STANCE);
+                    q.sides(side);
+                    q.face *= look.signum();
+                    let b = q.bones(all);
+                    [3, 9].map(|k| b[k].1.distance(end[k].1)).iter().sum::<f32>()
+                });
+                if (far[0] - far[1]).abs() > 0.2 {
+                    let n = &mut count[usize::from(string)];
+                    n[0] += 1;
+                    n[1] += u32::from((far[1] < far[0]) == p.foot(all));
+                }
+            };
+            let strikes = |n: u16| state::strikes(f.action(n).2) && f.can(n);
+            for n in (0..f.actions.len() as u16).filter(|&n| strikes(n)) {
+                let mut p = Player::new(0, 0, i, Vec2::ZERO);
+                p.act(all, Attack, n);
+                if f.script(p.motion).is_some_and(|s| s.of(op::STAYS[0]).next().is_some()) {
+                    continue;
+                }
+                p.frame = f.opens(n);
+                let sets = (26..33).filter_map(|s| f.sets.get(s)).flatten();
+                for next in sets.filter(|c| commands::plain(c, n)).filter_map(|c| commands::action(c)) {
+                    if next != n && strikes(next) {
+                        let mut q = p.clone();
+                        q.start(all, next);
+                        ends(q, true);
+                    }
+                }
+                ends(p, false);
+            }
+        }
+        println!("{count:?}");
+        assert!(count.iter().all(|n| n[0] > 300 && n[1] * 10 > n[0] * 9), "{count:?}");
+        Ok(())
+    }
+
+    /// A throw with the other foot ahead is the mirror image of the same throw.
+    #[test]
+    fn throws_with_either_foot() -> anyhow::Result<()> {
+        let Some(app) = crate::tests::open()? else { return Ok(()) };
+        let all = &app.data.fighters;
+        let mut count = 0;
+        for (i, f) in all.iter().enumerate() {
+            for n in (0..f.actions.len() as u16).filter(|&n| f.action(n).2 == state::THROW) {
+                let far = [false, true].map(|other| {
+                    let mut g = Fight::new(Mode::Watch, &[i, (i + 1) % all.len()], Rules::default());
+                    g.players[0].sides(other);
+                    g.throw(all, 0, 1, n).then(|| {
+                        (0..40).for_each(|_| g.players.iter_mut().for_each(|p| p.advance(all, p.face, false, 1.)));
+                        let [a, b] = [0, 1].map(|k| g.players[k].bones(all));
+                        [0, 1, 2].map(|k| a[k].1.distance(b[k].1))
+                    })
+                });
+                if let [Some(a), Some(b)] = far {
+                    count += 1;
+                    assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.01), "{} {n} {far:?}", f.name);
+                }
+            }
+        }
+        println!("{count} throws");
+        assert!(count > 200);
+        Ok(())
+    }
+
+    /// A step to the side goes the same way whichever foot is ahead.
+    #[test]
+    fn steps_to_the_side() -> anyhow::Result<()> {
+        let Some(app) = crate::tests::open()? else { return Ok(()) };
+        let all = &app.data.fighters;
+        for i in 0..all.len() {
+            for (pad, right) in [(button::UP, true), (button::DOWN, true), (button::UP, false), (button::DOWN, false)] {
+                let way = [false, true].map(|other| {
+                    let face = if right { Vec2::X } else { -Vec2::X };
+                    let mut p = Player::new(0, 0, i, Vec2::ZERO);
+                    (p.face, p.right) = (face, right);
+                    p.act(all, Free, common::STANCE);
+                    p.sides(other);
+                    for t in 0..25 {
+                        p.read(if (8..11).contains(&t) { pad } else { 0 }, right);
+                        p.advance(all, face, false, 3.);
+                    }
+                    p.pos.y
+                });
+                assert!(way[0].abs() > 0.1 && way[0] * way[1] > 0., "{} {right} {way:?}", all[i].name);
+                assert_eq!(way[0] > 0., pad == button::DOWN, "{} {right} {way:?}", all[i].name);
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn bodies_push_each_other() {
         let at = |x: f32| (Vec2::new(x, 0.), [0., 1.8], 0.26);
@@ -3524,10 +3662,16 @@ mod tests {
 
     #[test]
     fn the_side_and_the_height_choose_the_reaction() {
-        assert_eq!([0, 1, 2].map(|side| sided(0x4168, react::STAND, side, 1.)), [0x4168, 0x4168, 0x4169]);
-        assert_eq!([0, 1, 2].map(|side| sided(0x4168, react::STAND + 1, side, 1.)), [0x4168, 0x4169, 0x4168]);
-        assert_eq!([1.5, 0.3].map(|high| sided(0x4180, react::AIR, 2, high)), [0x4180, 0x4182]);
-        assert_eq!([1.5, 0.7].map(|high| sided(0x41a7, react::AIR + 1, 0, high)), [0x41a7, 0x41a9]);
-        assert_eq!(sided(NONE, react::GUARD, 2, 1.), NONE);
+        assert_eq!(
+            [None, Some(true), Some(false)].map(|left| sided(0x4168, react::STAND, left, 1.)),
+            [0x4168, 0x4168, 0x4169]
+        );
+        assert_eq!(
+            [None, Some(true), Some(false)].map(|left| sided(0x4168, react::STAND + 1, left, 1.)),
+            [0x4168, 0x4169, 0x4168]
+        );
+        assert_eq!([1.5, 0.3].map(|high| sided(0x4180, react::AIR, Some(false), high)), [0x4180, 0x4182]);
+        assert_eq!([1.5, 0.7].map(|high| sided(0x41a7, react::AIR + 1, None, high)), [0x41a7, 0x41a9]);
+        assert_eq!(sided(NONE, react::GUARD, Some(false), 1.), NONE);
     }
 }

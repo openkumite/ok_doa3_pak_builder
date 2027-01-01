@@ -26,7 +26,7 @@ fn build(id: &str, path: Option<&Path>, dest: &Path, stop: bool, skip: &[&str]) 
 fn describes_the_disc_and_embeds_the_game() {
     let [game] = Doa3.games() else { panic!("expected a single game") };
     let [disc] = game.inputs else { panic!("expected one image") };
-    assert_eq!((game.id, game.data, game.version), ("doa3", 5, env!("CARGO_PKG_VERSION")));
+    assert_eq!((game.id, game.data, game.version), ("doa3", 6, env!("CARGO_PKG_VERSION")));
     assert_eq!((disc.id, disc.required, disc.kind), ("doa3", true, InputKind::Image));
     assert_eq!(disc.optional.iter().map(|o| o.id).collect::<Vec<_>>(), ["music", "movies"]);
     let wasm = Doa3.logic();
