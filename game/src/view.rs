@@ -29,6 +29,8 @@ const PER_SLOT: u32 = 4096;
 const FAINT: u32 = PER_SLOT / 2;
 /// How much of such a thing is seen then, and what it loses in a frame.
 const HARDLY: f32 = 0.22;
+/// The same of branches, which are many over each other.
+const THIN: f32 = 0.04;
 const FADES: f32 = 0.07;
 /// The clip with what is there for some of the time only.
 const GOING: &str = "coming and going";
@@ -356,10 +358,40 @@ impl Part {
 }
 
 /// Something slim that stands in an arena, a tree or a lantern: its middle, how thick it is and how much is seen.
+/// Or the branches of one, pictures that are seen through: their triangles.
 pub struct Thing {
     at: Vec2,
     radius: f32,
     seen: f32,
+    leaves: Vec<[Vec3; 3]>,
+}
+impl Thing {
+    /// Whether it is between `eye` and the one who stands at `p`.
+    fn hides(&self, eye: Vec3, p: Vec3) -> bool {
+        if !self.leaves.is_empty() {
+            return [0.3, 1.1, 1.8].iter().any(|y| self.leaves.iter().any(|t| meets(eye, p + Vec3::Y * *y, t)));
+        }
+        let way = p.xz() - eye.xz();
+        let part = (self.at - eye.xz()).dot(way) / way.length_squared().max(0.01);
+        // (one's own width beside it; what stands right behind them hides nobody)
+        let beside = self.at.distance(eye.xz() + way * part.clamp(0., 1.));
+        part > -0.1 && part * way.length() < way.length() - 0.2 && beside < self.radius + 0.35
+    }
+}
+/// Whether the way from `a` to `b` goes through a triangle.
+fn meets(a: Vec3, b: Vec3, [p, q, r]: &[Vec3; 3]) -> bool {
+    let (way, u, v, from) = (b - a, q - p, r - p, a - p);
+    let (h, k) = (way.cross(v), from.cross(u));
+    let n = u.dot(h);
+    let [s, t, part] = [from.dot(h), way.dot(k), v.dot(k)].map(|x| x / n);
+    n.abs() > 1e-9 && s >= 0. && t >= 0. && s + t <= 1. && (0. ..0.95).contains(&part)
+}
+/// Whether a picture that is seen through, around all of it `b`, is of branches: as large as a tree is, no glass and
+/// nothing that flows.
+fn leafy(look: &serde_json::Value, b: Bounds) -> bool {
+    let size = b[1] - b[0];
+    let plain = ["shine", "sheen", "mirrors", "scroll"].iter().all(|k| look["extras"][*k].is_null());
+    look["alphaMode"] == "BLEND" && plain && size.max_element() < 9. && size.y > 2.
 }
 /// Whether a node only stirs around its place.
 fn sways(n: &model::Node, track: &Track) -> bool {
@@ -651,7 +683,11 @@ impl Model {
             if floor.is_some() { m.vertices.iter().map(|v| v.pos.into()).collect() } else { vec![] };
         for (i, to) in thing.iter_mut().enumerate().filter(|_| floor.is_some()) {
             let mut ix = vec![];
-            for p in m.prims.iter().filter(|p| p.node as usize == i) {
+            for (k, p) in m.prims.iter().filter(|p| p.node as usize == i).enumerate() {
+                // (a tree is as slim as its trunk: its branches are seen through)
+                if info.materials.get(info.part(i, k)?.0).is_some_and(|look| look["alphaMode"] == "BLEND") {
+                    continue;
+                }
                 ix.extend_from_slice(
                     m.indices
                         .get(p.first_index as usize..)
@@ -663,7 +699,7 @@ impl Model {
             let top = ix.iter().map(|&i| places[i as usize].y).fold(f32::MIN, f32::max);
             if let Some((at, radius)) = slim(&places, &ix, [floor + 0.4, floor + 2.]).filter(|_| top > floor + 1.) {
                 *to = Some(this.things.len());
-                this.things.push(Thing { at, radius, seen: 1. });
+                this.things.push(Thing { at, radius, seen: 1., leaves: vec![] });
             }
         }
         let fades = |node: usize| this.extras.iter().any(|(i, e)| *i == node && !e.alpha.is_empty());
@@ -678,7 +714,7 @@ impl Model {
             let (material, skin) = info.part(node, k)?;
             let look = info.materials.get(material).context("missing material")?;
             let faded = fades(node);
-            let thing = thing[node].filter(|_| look["alphaMode"] != "BLEND");
+            let mut thing = thing[node].filter(|_| look["alphaMode"] != "BLEND");
             let clear = faded || look["alphaMode"] == "BLEND";
             let surface = match (actor, clear) {
                 (true, _) => Surface::Actor,
@@ -696,6 +732,14 @@ impl Model {
             let ix = m.indices.get(start..start + p.count as usize).context("bad triangle list")?;
             let lo = *ix.iter().min().context("empty part")? as usize;
             let hi = *ix.iter().max().context("empty part")? as usize;
+            if floor.is_some() && !moves && !faded {
+                let leaves: Vec<_> =
+                    ix.as_chunks::<3>().0.iter().map(|t| t.map(|i| Vec3::from(m.vertices[i as usize].pos))).collect();
+                if seen::around(leaves.iter().flatten().copied()).is_some_and(|b| leafy(look, b)) {
+                    thing = Some(this.things.len());
+                    this.things.push(Thing { at: Vec2::ZERO, radius: 0., seen: 1., leaves });
+                }
+            }
             let extras = &look["extras"];
             let mirrors = extras["mirrors"] == true;
             // the disc's own strength and power of the highlight
@@ -855,8 +899,11 @@ impl Model {
             ensure!(p.source.is_empty() || scene::mesh_move(p.id, &p.vertices), "Cannot move a mesh of {}", self.file);
             let seen = p.thing.map_or(1., |i| self.things[i].seen);
             if seen < 1. {
-                let faint =
-                    |v: &Vertex| Vertex { material: [1.; 4], color: [v.color[0], v.color[1], v.color[2], seen], ..*v };
+                let faint = |v: &Vertex| Vertex {
+                    material: [1.; 4],
+                    color: (Vec4::from(v.color) * Vec3::ONE.extend(seen)).into(),
+                    ..*v
+                };
                 let vertices: Vec<_> = p.vertices.iter().map(faint).collect();
                 ensure!(scene::mesh_move(p.id + FAINT, &vertices), "Cannot move a mesh of {}", self.file);
                 clear.push(p.id + FAINT);
@@ -903,14 +950,9 @@ impl Model {
     fn arena(&mut self, s: &mut Scene, who: &[Vec3], seen: &Seen) -> Result<Vec<u32>> {
         let eye = Vec3::from(s.eye);
         for t in &mut self.things {
-            let hides = who.iter().any(|p| {
-                let way = p.xz() - eye.xz();
-                let part = (t.at - eye.xz()).dot(way) / way.length_squared().max(0.01);
-                // (one's own width beside it; what stands right behind them hides nobody)
-                let beside = t.at.distance(eye.xz() + way * part.clamp(0., 1.));
-                part > -0.1 && part * way.length() < way.length() - 0.2 && beside < t.radius + 0.35
-            });
-            t.seen = (t.seen + if hides { -FADES } else { FADES }).clamp(HARDLY, 1.);
+            let hides = who.iter().any(|p| t.hides(eye, *p));
+            t.seen = (t.seen + if hides { -FADES } else { FADES })
+                .clamp(if t.leaves.is_empty() { HARDLY } else { THIN }, 1.);
         }
         let globals = self.around(s.tick, s.eye.into(), s.target.into());
         self.move_parts(&globals, s, &Sight::of(s, false), seen)
@@ -1453,5 +1495,17 @@ mod tests {
         // a bird, and a wheel
         assert!(!sways(&palm, &Track::T(vec![Vec3::X, Vec3::new(1., 0., 3.)])));
         assert!(!sways(&palm, &Track::R(vec![Quat::from_rotation_z(1.5)])));
+    }
+
+    #[test]
+    fn branches_hide_who_is_behind_them() {
+        let leaf = [Vec3::new(-1., 0., 2.), Vec3::new(1., 0., 2.), Vec3::new(0., 3., 2.)];
+        let t = Thing { at: Vec2::ZERO, radius: 0., seen: 1., leaves: vec![leaf] };
+        let eye = Vec3::new(0., 1.5, 5.);
+        assert!(t.hides(eye, Vec3::ZERO) && !t.hides(eye, Vec3::X * 4.) && !t.hides(eye, Vec3::Z * 3.));
+        let look = |extras: serde_json::Value| serde_json::json!({"alphaMode": "BLEND", "extras": extras});
+        let [tree, sky] = [6., 600.].map(|x| [Vec3::ZERO, Vec3::splat(x)]);
+        assert!(leafy(&look(().into()), tree) && !leafy(&look(().into()), sky));
+        assert!(!leafy(&look(serde_json::json!({"scroll": [0., 1.]})), tree));
     }
 }
