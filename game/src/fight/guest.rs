@@ -131,9 +131,16 @@ fn rig(f: &Fighter, stance: &Bones) -> Result<Rig> {
 pub struct Plunge {
     pub rig: Rig,
     pub ticks: Vec<Instant>,
-    /// In which of them they lie on the floor: after that only the camera moves.
+    /// In which of them they lie on the floor: after that only the other moves, and the camera.
     pub lands: usize,
+    /// How the other runs to the edge up there, over it along +Z at height 0, and leaps after them: a tick each.
+    pub run: Vec<Chaser>,
 }
+/// One who goes after another: the bones about `at`.
+pub type Chaser = (Vec<Mat4>, Vec3);
+/// How far from the edge a recorded run begins, and how deep the leap is followed.
+const RUN_UP: f32 = 12.;
+const PLUNGED: f32 = -6.;
 /// A tick of it.
 pub struct Instant {
     /// The bones about `at`.
@@ -146,8 +153,27 @@ pub struct Instant {
     pub blows: Vec<(usize, u32)>,
     pub puffs: Vec<Puff>,
     pub calls: Vec<Call>,
+    /// The other, once they have leapt down too.
+    pub next: Option<Chaser>,
+}
+fn chaser(p: &Player, all: &[Fighter]) -> Chaser {
+    let at = on(p.pos, p.floor + p.height);
+    (p.seen(all).iter().map(|b| Mat4::from_rotation_translation(b.0, b.1 - at)).collect(), at)
 }
 impl Plunge {
+    fn run(all: &[Fighter]) -> Vec<Chaser> {
+        let mut fight = Fight::new(Mode::Versus, &[ME; 2], Rules::default());
+        fight.edge = (Vec2::ZERO, Vec2::NEG_Y);
+        let p = &mut fight.players[1];
+        (p.pos, p.face, p.was) = (Vec2::NEG_Y * RUN_UP, Vec2::Y, None);
+        p.stood = p.pos;
+        let mut run = vec![];
+        while run.len() < 600 && fight.players[1].height > PLUNGED {
+            fight.leap(all, 1);
+            run.push(chaser(&fight.players[1], all));
+        }
+        run
+    }
     /// From `above` down to `below`, struck from `behind` or from the front. `f` is opened.
     pub fn new(f: Fighter, above: Arc<Ground>, below: Arc<Ground>, behind: bool) -> Result<Self> {
         let rig = rig(&f, &f.bones(&f.skeleton, f.action(common::STANCE).0, 0, Vec2::ZERO, 0., Vec2::Y))?;
@@ -158,9 +184,8 @@ impl Plunge {
         fight.land(&all, below.clone(), 0);
         let (mut ticks, mut lands) = (vec![], None);
         while ticks.len() < 600 {
-            let p = &fight.players[0];
-            let at = on(p.pos, p.floor + p.height);
-            let bones = p.seen(&all).iter().map(|b| Mat4::from_rotation_translation(b.0, b.1 - at)).collect();
+            let (p, other) = (&fight.players[0], &fight.players[1]);
+            let (bones, at) = chaser(p, &all);
             let calls = fight.cues.iter().flat_map(|cue| match *cue {
                 Cue::Common(id) if id != NONE => vec![(format!("fight_se_{id:03}"), LOUD[0])],
                 Cue::Thing(k) => crash(&below.things[k]),
@@ -175,12 +200,13 @@ impl Plunge {
                 blows: fight.blows.clone(),
                 puffs: fight.puffs.clone(),
                 calls: calls.collect(),
+                next: (other.height < AWAIT / 2.).then(|| chaser(other, &all)),
             });
             if p.doing == Down {
                 lands = lands.or(Some(ticks.len() - 1));
             }
-            if let (Some(lands), None) = (lands, fight.sunk) {
-                return Ok(Self { rig, ticks, lands });
+            if let (Some(lands), None, None) = (lands, fight.sunk, fight.fell) {
+                return Ok(Self { rig, ticks, lands, run: Self::run(&all) });
             }
             fight.tick(&all, &Input::default());
         }
@@ -268,6 +294,10 @@ impl Guest {
     }
     pub fn puffs(&self) -> &[Puff] {
         &self.fight.puffs
+    }
+    /// The face, for `Model::express`.
+    pub fn mood(&self) -> &Shapes {
+        &self.me().mood.now
     }
     pub fn floor(&self) -> f32 {
         self.me().floor
@@ -518,9 +548,11 @@ impl Guest {
         self.look(other.head.unwrap_or(other.position + Vec3::Y * 1.6));
         self.hear();
     }
+    /// Where they look, and what the face does.
     fn look(&mut self, at: Vec3) {
         let data = self.data.clone();
         self.fight.players[0].look(&data.all, at + Vec3::Y * 0.1);
+        self.fight.players[0].grimace(&data.all, self.fight.ticks);
     }
     /// The other is in the hands from now on.
     fn catch(&mut self, health: i32) {
@@ -994,12 +1026,50 @@ mod tests {
                     let most = fall.ticks.iter().map(|t| t.broken.count_ones()).max();
                     ensure!(letters == 0 || most == Some(letters + 1), "{most:?} of {letters} letters");
                     ensure!(fall.ticks.iter().any(|t| !t.calls.is_empty()), "silent");
+                    // the other comes down once the first lies there, and stands beside them in the end
+                    let comes = fall.ticks.iter().position(|t| t.next.is_some()).context("nobody comes after")?;
+                    let (from, to) = (fall.ticks[comes].next.as_ref(), fall.ticks.last().and_then(|t| t.next.as_ref()));
+                    let (from, to) = from.zip(to).context("the other is gone again")?;
+                    let apart = (to.1 - last.at).with_y(0.).length();
+                    ensure!(comes >= fall.lands && from.1.y - to.1.y > 5., "{comes}: {} to {}", from.1, to.1);
+                    ensure!((to.1.y - below.height(flat(to.1))).abs() < 0.01 && (0.8..2.6).contains(&apart), "{apart}");
+                    // and up there they ran at the edge and leapt far over it
+                    let (first, over) = (&fall.run[0], fall.run.iter().find(|c| c.1.z > 0.).context("no leap")?);
+                    ensure!(
+                        (first.1.z + RUN_UP).abs() < 0.1 && first.1.y.abs() < 0.01 && over.1.y > 0.2,
+                        "{} {}",
+                        first.1,
+                        over.1
+                    );
                 }
             }
         }
         Ok(())
     }
 
+    /// Who says something before the fight moves the lips.
+    #[test]
+    fn who_speaks_moves_the_lips() -> Result<()> {
+        let Some(root) = std::env::var_os("DOA3_ASSETS").map(PathBuf::from) else { return Ok(()) };
+        let read = |file: &str| Ok(std::fs::read(root.join(file))?);
+        let mut spoke = 0;
+        for id in 0..crate::Catalog::parse(&read("manifest.json")?)?.fighters.len() {
+            let mut g = Guest::load(crate::Catalog::parse(&read("manifest.json")?)?, id, &read)?;
+            let mut other = g.view();
+            other.position = Vec3::X * 3.;
+            let (long, mut said, mut wide) = (g.enter(Vec3::ZERO, Vec3::X), false, 0f32);
+            for _ in 0..long {
+                g.step(Pad::default(), &other, Vec3::X, versus::Phase::Intro);
+                said |= g.calls().iter().any(|c| c.0.starts_with("line_"));
+                wide = wide.max(1. - g.mood()[1][0]);
+            }
+            ensure!(!said || wide > 0.5, "{} speaks with the mouth shut: {wide}", g.fighter().name);
+            println!("{} {said} {wide}", g.fighter().name);
+            spoke += usize::from(said);
+        }
+        ensure!(spoke > 10, "only {spoke} speak");
+        Ok(())
+    }
     #[test]
     fn everybody_fights() {
         let Some(root) = std::env::var_os("DOA3_ASSETS") else { return };
