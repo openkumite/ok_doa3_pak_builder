@@ -266,8 +266,10 @@ fn what_is_heard_and_shown() -> Result<()> {
     let Some(app) = open()? else { return Ok(()) };
     let there = |path: &str| sdk::file_size(&format!("assets/{path}")).is_some_and(|n| n > 0);
     for f in &app.data.fighters {
-        let poses = f.poses();
-        assert!(!poses.is_empty(), "{}", f.name);
+        // (one of them never says a word)
+        assert!(f.poses().len() > 3 && !f.intros.is_empty(), "{}", f.name);
+        assert!(f.wins.iter().all(|s| !s.shots.is_empty() && s.text.is_some() != (f.id == "bni")), "{}", f.name);
+        let poses: Vec<_> = f.intros.iter().chain(&f.wins).map(|s| f.action(s.act).0).collect();
         let of = |m: u16| f.script(m).into_iter().flat_map(|s| s.1.iter()).map(|s| s[1]).filter(|n| *n >= 0x8000);
         for id in poses.iter().flat_map(|&m| of(m)) {
             assert!(there(&format!("doa3/sounds/line_{:03}.flac", id & 0x7fff)), "{}: {id:x}", f.name);
@@ -294,6 +296,42 @@ fn what_is_heard_and_shown() -> Result<()> {
             m.play(film.seconds.min(20.))?;
         }
     }
+    Ok(())
+}
+/// An intro each, the last of the fight once more from two sides, and the winner's pose.
+#[test]
+fn a_match_has_its_intros_its_replay_and_its_pose() -> Result<()> {
+    let Some(app) = open()? else { return Ok(()) };
+    let all = &app.data.fighters;
+    let who = ["ryu", "nin"].map(|id| all.iter().position(|f| f.id == id).unwrap_or(0));
+    let mut f = Fight::new(Mode::Versus, &who, Rules::default());
+    f.introduce(all);
+    let (mut seen, mut words) = (vec![], vec![]);
+    let mut heard = 0;
+    for t in 0..3000 {
+        f.tick(all, &Input::default());
+        heard += f.cues.iter().filter(|c| matches!(c, Cue::Speech(..))).count();
+        words.extend(f.words.clone().filter(|w| words.last() != Some(w)));
+        let now = match f.phase {
+            Phase::Intro(i, _) => ["intro 0", "intro 1"][i],
+            Phase::Ready(_) => "ready",
+            Phase::Play => "play",
+            Phase::Replay(_) => "replay",
+            _ => "result",
+        };
+        if seen.last() != Some(&now) {
+            seen.push(now);
+        }
+        if t == 700 {
+            f.players[1].hp = 0;
+        }
+        if f.round == 2 {
+            break;
+        }
+    }
+    assert_eq!(seen, ["intro 1", "intro 0", "ready", "play", "result", "replay", "result", "ready"]);
+    assert_eq!(words[..2], ["Prepare yourself, Hayabusa!", "Come!"]);
+    assert!(words.len() == 3 && heard >= 3, "{words:?} {heard}");
     Ok(())
 }
 #[test]
@@ -907,5 +945,27 @@ fn bodies_stay_apart() -> Result<()> {
     }
     println!("{near:?}");
     ensure!(near[5] > 10000 && near[1] * 50 < near[5], "{near:?}");
+    Ok(())
+}
+
+/// Nobody changes their feet out of nothing as a move ends: many end as the stance's mirror, and one stands so then.
+#[test]
+fn moves_end_as_one_stands() -> Result<()> {
+    let Some(app) = open()? else { return Ok(()) };
+    let all = &app.data.fighters;
+    for (i, f) in all.iter().enumerate() {
+        let acts =
+            f.sets.iter().flatten().filter(|c| commands::plain(c, data::NONE)).filter_map(|c| commands::action(c));
+        let mut acts: Vec<_> = acts.filter(|&n| f.can(n) && data::state::strikes(f.action(n).2)).collect();
+        acts.sort_unstable();
+        acts.dedup();
+        let far = |n: u16| Fight::new(Mode::Watch, &[i, i], Rules::default()).ends(all, n);
+        let ends: Vec<_> = acts.iter().filter_map(|&n| Some((n, far(n)?))).collect();
+        let turned = ends.iter().filter(|e| e.1.1).count();
+        let jumps: Vec<_> = ends.iter().filter(|e| e.1.0 > 0.5).map(|e| format!("{:x} {:.2}", e.0, e.1.0)).collect();
+        println!("{}: {} moves, {turned} mirrored, jump: {jumps:?}", f.name, ends.len());
+        // (the last one always stands the same way)
+        ensure!((turned > 0 || f.id == "bni") && jumps.len() * 3 < ends.len() * 2, "{}", f.name);
+    }
     Ok(())
 }

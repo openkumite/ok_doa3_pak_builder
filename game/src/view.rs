@@ -3,7 +3,6 @@
 use crate::four::{Columns, Four};
 use crate::{
     Arena, Catalog, Page, Session,
-    camera::FOV,
     cloth::Garments,
     data::Bones,
     fight::{Fx, PUFFS, Phase, Puff, SHAKE},
@@ -1292,14 +1291,14 @@ impl View {
             let t = f.ticks as f32;
             let jolt = Vec3::new((t * 2.1).sin(), (t * 2.9).cos(), 0.) * 0.035 * k * k;
             // (a narrow window sees as much to the sides)
-            s.fov = FOV * (1.33 / aspect).max(1.);
+            s.fov = f.camera.fov * (1.33 / aspect).max(1.);
             (s.eye, s.target) = ((f.camera.eye + jolt).into(), (f.camera.target + jolt).into());
             rim(&mut s);
             let (mut low, mut high) = (Vec3::MAX, Vec3::MIN);
             // (of a team battle's ten only two are here)
             let leaving = f.leaving.iter().map(|l| &l.0);
             let helps = f.help.iter().map(|h| &h.player);
-            for p in f.players.iter().filter(|p| !p.gone).chain(leaving).chain(helps) {
+            for p in f.players.iter().filter(|p| !p.gone && f.seen(p)).chain(leaving).chain(helps) {
                 let bones = p.seen(&data.fighters);
                 self.model(p.pick % 4 + 1, data.model(g.picks[p.pick]), None)?.act(&mut s, &bones, p.floor)?;
                 let at = Vec3::new(p.pos.x, p.floor, p.pos.y);
@@ -1392,7 +1391,7 @@ impl View {
             }
             self.seen = seen;
             match &g.game {
-                Some(f) if matches!(f.phase, Phase::Ready(_)) => self.look_below(data, g)?,
+                Some(f) if matches!(f.phase, Phase::Intro(..) | Phase::Ready(_)) => self.look_below(data, g)?,
                 Some(_) => {}
                 None => self.below.clear(),
             }

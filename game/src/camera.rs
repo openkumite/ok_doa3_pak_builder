@@ -1,5 +1,5 @@
 //! The fight's camera: beside the fighters, as near as all fit, round what stands in its way.
-use crate::ground::Ground;
+use crate::{data::Look, ground::Ground};
 use glam::{Vec2, Vec3};
 use std::f32::consts::{FRAC_PI_2, PI};
 
@@ -12,10 +12,11 @@ const HIGH: f32 = 0.925;
 /// How near a wall it gets.
 const CLEAR: f32 = 0.35;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub struct Camera {
     pub eye: Vec3,
     pub target: Vec3,
+    pub fov: f32,
     /// How far it has gone round the two, from beside them.
     turn: f32,
     set: bool,
@@ -42,16 +43,85 @@ pub struct Shot {
     pub high: f32,
 }
 
+impl Default for Camera {
+    fn default() -> Self {
+        Self { eye: Vec3::ZERO, target: Vec3::ZERO, fov: FOV, turn: 0., set: false, alone: false }
+    }
+}
 impl Camera {
+    /// Where one at `at` who looks along `face` turns to be seen by all of `shots`: no further than it takes.
+    pub fn room(at: Vec2, face: Vec2, shots: &[(Look, Look, u32)], ground: &Ground) -> Vec2 {
+        let hidden = |face: Vec2| {
+            let looks = shots.iter().flat_map(|(a, b, _)| [0., 0.25, 0.5, 0.75, 1.].map(|k| (a, b, k)));
+            let free = looks.map(|(a, b, k)| {
+                let [_, round, _, far, ..]: Look = std::array::from_fn(|i| a[i] + (b[i] - a[i]) * k);
+                let (x, z) = (round * PI / 32768.).sin_cos();
+                ground.sees(at, at + crate::data::ground(face, x, z) * (far + CLEAR))
+            });
+            free.map(|f| (0.9 - f).max(0.)).sum::<f32>()
+        };
+        let ways = (0..32).map(|i| ((i + 1) / 2) as f32 * if i % 2 == 0 { 0.2 } else { -0.2 });
+        let cost = |turn: &f32| hidden(Vec2::from_angle(*turn).rotate(face)) * 4. + turn.abs();
+        let turn = ways.min_by(|a, b| cost(a).total_cmp(&cost(b))).unwrap_or(0.);
+        Vec2::from_angle(turn).rotate(face)
+    }
+    /// Tick `t` of `shots` at `at` over `floor`, of somebody who looks along `face`.
+    pub fn show(
+        &mut self,
+        at: Vec3,
+        floor: f32,
+        face: Vec2,
+        shots: &[(Look, Look, u32)],
+        t: u32,
+        ground: Option<&Ground>,
+    ) {
+        let mut t = t;
+        let Some((a, b, part)) = shots.iter().enumerate().find_map(|(i, s)| {
+            let here = t < s.2 || i + 1 == shots.len();
+            let part = (t as f32 / s.2.max(1) as f32).min(1.);
+            t = t.saturating_sub(s.2);
+            here.then_some((s.0, s.1, part))
+        }) else {
+            return;
+        };
+        let [down, round, fov, far, aside, up, ahead] = std::array::from_fn(|i| a[i] + (b[i] - a[i]) * part);
+        let (down, round) = (down * PI / 32768., round * PI / 32768.);
+        let flat = |x: f32, z: f32| {
+            let v = crate::data::ground(face, x, z);
+            Vec3::new(v.x, 0., v.y)
+        };
+        self.target = at + Vec3::Y * up + flat(aside, ahead);
+        let way = flat(round.sin(), round.cos()) * down.cos() + Vec3::Y * down.sin();
+        let free = ground.map_or(1., |g| {
+            let eye = self.target + way * (far + CLEAR);
+            g.sees(Vec2::new(self.target.x, self.target.z), Vec2::new(eye.x, eye.z))
+        });
+        self.eye = self.target + way * ((far + CLEAR) * free - CLEAR).max(0.8);
+        let low = ground.map_or(floor, |g| g.height(Vec2::new(self.eye.x, self.eye.z)).max(floor));
+        self.eye.y = self.eye.y.max(low + 0.2);
+        (self.fov, self.set, self.alone, self.turn) = (fov.to_radians(), true, false, 0.);
+    }
     /// The next one is there at once.
     pub fn cut(&mut self) {
         self.set = false;
+    }
+    /// Part `part` of the way from where it looked at who stands at `at` to where it looks now: round before them.
+    pub fn swing(&mut self, (eye, target): (Vec3, Vec3), at: Vec2, part: f32) {
+        let part = part * part * (3. - 2. * part);
+        let out = |eye: Vec3| Vec2::new(eye.x, eye.z) - at;
+        let (a, b) = (out(eye), out(self.eye));
+        // (in between it goes near, not through who stands opposite)
+        let far = (a.length() + (b.length() - a.length()) * part) * (1. - 0.5 * (PI * part).sin());
+        let p = at + Vec2::from_angle(a.angle_to(b) * part).rotate(a.normalize_or(Vec2::X)) * far;
+        self.eye = Vec3::new(p.x, eye.y + (self.eye.y - eye.y) * part, p.y);
+        self.target = target.lerp(self.target, part);
     }
     pub fn follow(&mut self, s: &Shot, ground: Option<&Ground>) {
         // (to a winner at once: on the way round them it would be too near)
         if s.alone.is_some() != self.alone {
             (self.alone, self.set) = (s.alone.is_some(), false);
         }
+        self.fov += (FOV - self.fov) * if self.set { 0.14 } else { 1. };
         let mid = s.mid;
         let rise = (s.top - 1.8).max(0.);
         let gap = 2. * s.at.iter().map(|p| p.distance(mid)).fold(0., f32::max);
@@ -80,6 +150,11 @@ impl Camera {
                 + 4. * t.sin().powi(4)
         };
         let goal = ways.min_by(|a, b| cost(a).total_cmp(&cost(b))).unwrap_or(s.turn);
+        // (it does not squeeze past somebody's back on its way round: it cuts)
+        let eye = Vec2::new(self.eye.x, self.eye.z);
+        if (goal - self.turn).abs() > 0.5 && s.at.iter().any(|p| p.distance(eye) < 1.3) {
+            self.set = false;
+        }
         self.turn = if self.set { self.turn + ((goal - self.turn) * 0.08).clamp(-0.05, 0.05) } else { goal };
         let away = out(self.turn);
         let wall = ground.map_or(1., |g| g.sees(mid, mid + away * (d + CLEAR)));

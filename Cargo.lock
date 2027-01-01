@@ -267,7 +267,7 @@ dependencies = [
 
 [[package]]
 name = "doa3_pak"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -763,7 +763,7 @@ dependencies = [
 
 [[package]]
 name = "ok_doa3_pak_builder"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "kumite_pak",

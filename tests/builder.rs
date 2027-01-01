@@ -61,6 +61,7 @@ fn failure_and_cancellation_are_atomic() -> Result<()> {
     Ok(())
 }
 
+const MOVIES: &str = "assets/doa3/movies/";
 fn verify(path: &Path, music: bool) -> Result<()> {
     let mut pak = Pak::open(BufReader::new(File::open(path)?))?;
     pak.verify()?;
@@ -72,7 +73,7 @@ fn verify(path: &Path, music: bool) -> Result<()> {
     assert_eq!(index["pack"], GAME.id);
     assert_eq!(index["format"], ok_doa3_converter::pack::FORMAT);
     assert_eq!(index["source"]["release"], "USA");
-    for (key, count) in [("arenas", 26), ("fighters", 18), ("music", if music { 25 } else { 0 })] {
+    for (key, count) in [("arenas", 27), ("fighters", 18), ("music", if music { 25 } else { 0 })] {
         assert_eq!(index[key].as_array().unwrap().len(), count, "{key}");
     }
     let mut paths = HashSet::new();
@@ -87,9 +88,13 @@ fn verify(path: &Path, music: bool) -> Result<()> {
         }
     }
     collect(&index, &mut paths);
+    // (a movie is named by the start of its files' names)
+    for film in paths.extract_if(|p| p.starts_with(MOVIES)) {
+        assert!(pak.size(&format!("{film}.pictures")).is_some_and(|n| n > 100), "{film}");
+    }
     for path in &paths {
         // these start with numbers: how many motions, how high the floor is
-        if path.ends_with(".mot") || path.ends_with(".floor") {
+        if [".mot", ".floor", ".blind"].iter().any(|end| path.ends_with(end)) {
             assert!(pak.size(path).is_some_and(|n| n > 100), "{path}");
             continue;
         }
@@ -102,7 +107,7 @@ fn verify(path: &Path, music: bool) -> Result<()> {
         assert_eq!(pak.read_part(path, 0, 4)?, magic, "{path}");
     }
     // the motions name sounds by number, not by file
-    paths.extend(pak.names()?.into_iter().filter(|n| n.starts_with("assets/doa3/sounds/")));
+    paths.extend(pak.names()?.into_iter().filter(|n| n.starts_with("assets/doa3/sounds/") || n.starts_with(MOVIES)));
     assert!(paths.len() > 500, "{} files", paths.len());
     paths.extend(["manifest.json".into(), "logic.wasm".into(), "assets/manifest.json".into()]);
     let names = pak.names()?.into_iter().collect::<HashSet<_>>();

@@ -1,8 +1,7 @@
 //! The menus and the fight's bars, of the disc's own pictures at the places it has them: 720 x 480 on a 4:3 picture.
 use crate::{
     CHOICES, COLUMNS, Catalog, MENU, OPTIONS, Page, SEATS, STAGES, Session, TAG, TEAM, THEATER,
-    camera::FOV,
-    fight::{Fight, Mode, PAUSE, Phase},
+    fight::{Fight, Mode, PAUSE, POSE, Phase, REPLAY},
     online::{BATTLES, CODE, PLACES, ROWS, SERVER},
 };
 use glam::{Vec2, Vec3};
@@ -841,7 +840,7 @@ impl Screen<'_> {
         // (the picture is `view`'s: a window narrower than 4:3 sees as much to the sides)
         let wide = (720. + 2. * self.side) * self.scale[0];
         let high = 480. * self.scale[1] + 2. * self.top;
-        let zoom = high * 0.5 / (FOV * 0.5 * (1.33 * high / wide).max(1.)).tan();
+        let zoom = high * 0.5 / (c.fov * 0.5 * (1.33 * high / wide).max(1.)).tan();
         for (i, p) in f.players.iter().enumerate().filter(|p| p.1.hp > 0) {
             let at = Vec3::new(p.pos.x, p.floor + p.height + 1.95, p.pos.y) - c.eye;
             let far = at.dot(ahead);
@@ -878,7 +877,7 @@ impl Screen<'_> {
             // the title goes over a fight that plays by itself
             return self.opening(g);
         }
-        let posing = matches!(f.phase, Phase::Result(50..));
+        let posing = matches!(f.phase, Phase::Result(50..) | Phase::Replay(_) | Phase::Intro(..));
         if !posing {
             for i in 0..f.players.len() {
                 self.life(f, i);
@@ -889,7 +888,14 @@ impl Screen<'_> {
             self.clock(f);
             self.said(f);
         }
+        if let Some(words) = &f.words {
+            self.band(418., 30., [0, 0, 0, 110]);
+            let wide: f32 = words.chars().filter_map(|c| LETTERS.iter().find(|l| l.0 == c)).map(|l| l.4 - 2.).sum();
+            self.text([360., 433.], 0.5, (680. / wide.max(1.)).min(1.1), WHITE, words);
+        }
         match f.phase {
+            Phase::Intro(..) => {}
+            Phase::Replay(_) => self.word(400., 1., "REPLAY"),
             Phase::Ready(n) => self.word(236., 1., if n > 28 { "GET READY" } else { "FIGHT !!" }),
             Phase::Result(n) if n < 50 => {
                 if f.over() {
@@ -905,8 +911,9 @@ impl Screen<'_> {
                     }
                 }
             }
+            Phase::Result(..=REPLAY) => {}
             // (after the winner's words)
-            Phase::Result(200..) if f.mode == Mode::Team && f.finished() => self.teams(g, f),
+            Phase::Result(n) if n > POSE + 300 && f.mode == Mode::Team && f.finished() => self.teams(g, f),
             Phase::Result(_) => {
                 let alone = f.alone();
                 self.word(
@@ -920,7 +927,7 @@ impl Screen<'_> {
                 );
                 if f.finished() && f.mode.ladder() && f.mode != Mode::Survival && f.champion() != Some(0) {
                     let ask = self.keys("CONTINUE ?     [Start]  Yes     [Back]  No");
-                    self.text([360., 415.], 0.5, 1., WHITE, &ask);
+                    self.text([360., 462.], 0.5, 1., WHITE, &ask);
                 }
             }
             Phase::Play | Phase::Drop(..) => {}
