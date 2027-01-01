@@ -42,10 +42,13 @@ const FAST: f32 = -0.35;
 const CUT: u16 = 77;
 const LAST: u16 = 166;
 const SEEN: u16 = 195;
-/// Where they are at a tick of it.
+/// They hit the sign, and tumble from then on.
+const TUMBLES: u16 = 102;
+/// Where they are at a tick of it: faster and faster, then as fast as the air lets them.
 fn sunk(t: u16) -> Vec3 {
     if t < CUT {
-        Vec3::new(-0.5, 4., -19.) + Vec3::new(-0.085, -0.5, -0.48) * f32::from(t)
+        let t = f32::from(t);
+        Vec3::new(-2.1, 3.2, -20.3) + Vec3::new(-0.023, -0.333 - 0.0024 * t, -0.365) * t
     } else {
         Vec3::new(-0.35, -31.2 - 0.3 * f32::from(t - CUT), -32.6)
     }
@@ -53,6 +56,8 @@ fn sunk(t: u16) -> Vec3 {
 /// How high the last of it begins, and how much higher the next one is then.
 const NEXT: f32 = 9.;
 const LOW_AIR: f32 = 4.5;
+/// How many ticks that takes.
+const DOWN_IN: u16 = 22;
 /// The frame of `common::LEAP` that leaves the floor, and how: up, ahead.
 const LEAPS: u16 = 20;
 const LEAP: [f32; 2] = [0.11, 0.075];
@@ -1583,7 +1588,10 @@ impl Fight {
         let g = &all[p.fighter];
         let flies = p.doing == Fall || (p.doing == Hit && p.left == NONE);
         let hard = -way.dot(stop.out);
-        if !flies || p.slammed || hard < 0.012 || self.phase != Phase::Play {
+        // (who rolls on the floor only stops there)
+        let root = |k| p.from(all).root(p.motion, k).y;
+        let rolls = p.doing == Hit && (0..=p.frame.min(p.from(all).length(p.motion) - 1)).any(|k| root(k) < LOW);
+        if !flies || rolls || p.slammed || hard < 0.012 || self.phase != Phase::Play {
             return;
         }
         let behind = usize::from(p.face.dot(stop.out) < 0.);
@@ -1613,6 +1621,16 @@ impl Fight {
         } else {
             lists[usize::from(high)]
         };
+        if over {
+            self.edge = (p.pos, stop.out);
+        }
+        // (the tower's window does not stop them: they go through it as they fly)
+        if over && self.window() {
+            let p = &mut self.players[i];
+            (p.rise, p.drift) = (p.rise.clamp(-0.02, 0.03), stop.out * -p.drift.length().clamp(0.09, 0.16));
+            return self.drops(i, stop);
+        }
+        let p = &self.players[i];
         let Some(r) = g.reaction(list[behind]).filter(|r| g.has(r.0)) else { return };
         let at = p.bones(all)[1].1;
         let hips = p.from(all).root(p.motion, p.frame).y + p.height;
@@ -1628,18 +1646,7 @@ impl Fight {
         self.shake = SHAKE;
         if over {
             (p.rise, p.drift) = (0.06, stop.out * -0.055);
-            // (through the panel, not the pillar next to it: the picture cuts now anyhow)
-            if let Some(g) = &self.ground
-                && let Some(k) = g.panel(p.pos)
-            {
-                let along = stop.out.perp();
-                let off = (p.pos - g.things[k].at).dot(along);
-                let wide = g.things[k].radius;
-                p.pos -= along * (off - off.clamp(-wide, wide));
-            }
-            self.edge = (p.pos, stop.out);
-            self.phase = Phase::Drop(i, 0);
-            self.camera.cut();
+            self.drops(i, stop);
         } else {
             // (a glancing one hurts less)
             self.hurt(i, if slant { 5 } else { 10 });
@@ -1648,6 +1655,22 @@ impl Fight {
                 self.smash(k);
             }
         }
+    }
+    /// Player i goes over the edge.
+    fn drops(&mut self, i: usize, stop: Stop) {
+        let p = &mut self.players[i];
+        // (through the panel, not the pillar next to it: the picture cuts now anyhow)
+        if let Some(g) = &self.ground
+            && let Some(k) = g.panel(p.pos)
+        {
+            let along = stop.out.perp();
+            let off = (p.pos - g.things[k].at).dot(along);
+            let wide = g.things[k].radius;
+            p.pos -= along * (off - off.clamp(-wide, wide));
+        }
+        self.edge = (p.pos, stop.out);
+        self.phase = Phase::Drop(i, 0);
+        self.camera.cut();
     }
     /// Player 0 flies at the first plain wall in one of 32 directions from the start, `turn` off the way straight at it.
     #[cfg(test)]
@@ -1721,9 +1744,9 @@ impl Fight {
         }
         false
     }
-    /// Player 0 flies at an edge, where there is room: whether they go over it.
+    /// Player 0 flies (or `rolls` on the floor) at an edge, where there is room: whether they go over it.
     #[cfg(test)]
-    pub fn throw_over(&mut self, all: &[Fighter], (at, out): (Vec2, Vec2)) -> bool {
+    pub fn throw_over(&mut self, all: &[Fighter], (at, out): (Vec2, Vec2), rolls: bool) -> bool {
         let Some(g) = self.ground.clone() else { return false };
         if g.free(at + out * 0.01, at + out * 3.) < 1. {
             return false;
@@ -1734,9 +1757,13 @@ impl Fight {
         }
         let p = &mut self.players[0];
         let Some(r) = all[p.fighter].reaction(common::FALLS[1]) else { return false };
-        p.react(all, Fall, r, None);
+        p.react(all, if rolls { Hit } else { Fall }, r, None);
         (p.height, p.rise, p.drift) = (1., 0.05, out * -0.08);
         (0..40).any(|_| {
+            if rolls {
+                self.players[0].pos -= out * 0.08;
+                self.players[0].height = 0.;
+            }
             self.tick(all, &Input::default());
             matches!(self.phase, Phase::Drop(..))
         })
@@ -1779,7 +1806,7 @@ impl Fight {
     }
 
     /// Whether somebody still falls past the arena's sign: then its letters burst one by one.
-    fn sinks(&mut self) -> bool {
+    fn sinks(&mut self, all: &[Fighter]) -> bool {
         let (Some(t), Some(g)) = (self.sunk, self.ground.clone()) else { return false };
         self.sunk = (t < SEEN).then_some(t + 1);
         if t >= LAST {
@@ -1791,7 +1818,12 @@ impl Fight {
             if falls {
                 (p.pos, p.height) = (Vec2::new(at.x, at.z), at.y - p.floor);
                 p.stood = p.pos;
-                p.face = Vec2::from_angle(0.03).rotate(p.face);
+            }
+            if falls
+                && t == TUMBLES
+                && let Some(r) = all[p.fighter].reaction(common::FELL).filter(|r| all[p.fighter].has(r.0))
+            {
+                p.react(all, Fall, r, None);
             }
             if t + 1 == LAST {
                 p.height = LOW_AIR + if falls { 0. } else { NEXT };
@@ -1800,8 +1832,7 @@ impl Fight {
         }
         for (k, t) in g.things.iter().enumerate() {
             let now = match t.kind {
-                // (it bursts ahead of them)
-                LETTER => at.y < t.high + 3.,
+                LETTER => at.y < t.high - 1.5,
                 // (it comes down with them)
                 DEBRIS => at.y - g.height(g.start) < 13. && self.blows.iter().all(|b| b.0 != k),
                 _ => false,
@@ -2451,7 +2482,9 @@ impl Fight {
         // (the camera comes down looking along the street)
         let line = if sign.is_some() { Vec2::NEG_Y } else { g.line };
         // (round the one who fell)
-        let (after, mut ways) = (self.after(i), [0., 0.9, -0.9].into_iter());
+        // (on the street beside them, as the camera looks along it)
+        let first = if sign.is_some() { [1., 0., -1.] } else { [0., 0.9, -0.9] };
+        let (after, mut ways) = (self.after(i), first.into_iter());
         let mut order: Vec<_> = (0..self.players.len()).collect();
         order.sort_by_key(|&k| k != after);
         for k in order {
@@ -2465,14 +2498,22 @@ impl Fight {
             p.pos = g.keep(g.start, g.start + way * along, 0).0;
             (p.stood, p.floor) = (p.pos, g.height(p.pos));
             (p.rise, p.drift, p.pull) = (-0.15, Vec2::ZERO, PLAIN);
-            p.face = -way;
+            p.face = if k == i { p.face } else { -way };
             if k == i {
-                if let Some(r) = all[p.fighter].reaction(common::FELL).filter(|r| all[p.fighter].has(r.0)) {
+                // (past the sign they still go over as they went through the window)
+                let behind = usize::from(p.face.dot(self.edge.1) < 0.);
+                let (list, face) = if sign.is_none() {
+                    (common::FELL, -way)
+                } else {
+                    (common::EDGE[behind], if behind == 1 { line } else { -line })
+                };
+                p.face = face;
+                if let Some(r) = all[p.fighter].reaction(list).filter(|r| all[p.fighter].has(r.0)) {
                     p.react(all, Fall, r, None);
-                }
-                if sign.is_some() {
-                    // (they hang in the air until the last of it)
-                    p.still = LAST as _;
+                    if sign.is_none() {
+                        // (so that the last of their turns brings them down flat)
+                        p.frame = all[p.fighter].length(r.0).saturating_sub(DOWN_IN);
+                    }
                 }
                 // (nobody is beaten by a fall)
                 p.hp = p.hp.saturating_sub(damage).max(1);
@@ -2504,7 +2545,7 @@ impl Fight {
         self.ground = Some(g);
         comes.into_iter().for_each(|k| self.smash(k));
         // (the first one is there at once)
-        self.sinks();
+        self.sinks(all);
         // (the first picture there is seen from there)
         self.film(all);
     }
@@ -2598,11 +2639,20 @@ impl Fight {
                 if self.camera.watch(hips(won).lerp(hips(self.players[won].foe), 0.3), ground) {
                     return;
                 }
-                (s.turn, s.zoom, s.high) = match usize::from(n) {
-                    0..=SECOND => (0.5, 0.95, -0.4),
-                    n if n <= self.blow() => (-0.7, 0.8, -0.5),
-                    _ => (0.3, 1.1, 0.1),
+                let (at, last) = (usize::from(n).saturating_sub(1), self.past.len());
+                let (to, turn, zoom, high) = match at {
+                    _ if at < SECOND => (SECOND, 0.5, 0.95, -0.4),
+                    _ if at < self.blow() => (self.blow(), -0.7, 0.8, -0.5),
+                    _ => (last, 0.3, 1.1, 0.1),
                 };
+                // (what is still to come until the next cut; at the end the last of it stays)
+                let foe = self.players[won].foe;
+                let from = at.min(last - 1);
+                let part = self.past.range(from..to.clamp(from + 1, last)).step_by(6);
+                let pairs: Vec<_> = part.map(|p| [won, foe].map(|i| p.players[i].pos)).collect();
+                self.camera.beside(&pairs, turn, zoom, floor + high, s.line, ground);
+                self.camera.target = hips(won).lerp(hips(foe), 0.3);
+                return;
             }
             Phase::Result(n) if n >= POSE => {
                 let won = self.winner();
@@ -2808,6 +2858,10 @@ impl Fight {
         self.film(all);
         if matches!(self.phase, Phase::Play | Phase::Result(..REPLAY)) && self.mode != Mode::Practice && !self.slow() {
             let now = self.present();
+            // (it starts on the floor)
+            if self.players.iter().any(|p| p.height > 3.) {
+                self.past.clear();
+            }
             self.past.push_back(now);
             if self.past.len() > KEPT {
                 self.past.pop_front();
@@ -3040,7 +3094,8 @@ impl Fight {
                 }
                 // the picture cuts to the arena below in the middle of the fall (at last also if the other does not come)
                 let out = self.window() && self.blows.iter().any(|b| b.1 >= 20);
-                let gone = self.players[after].height < -2. || n > 240 || out;
+                // (deeper the arena's own roofs and rocks would hide them)
+                let gone = self.players[after].height < -2. || self.players[i].height < -5. || n > 240 || out;
                 return if gone { Event::Drop } else { Event::None };
             }
         };
@@ -3077,7 +3132,7 @@ impl Fight {
         }
         self.helps(all);
         // (the clock stands still)
-        if playing && self.sinks() {
+        if playing && self.sinks(all) {
             return Event::None;
         }
         if !playing {

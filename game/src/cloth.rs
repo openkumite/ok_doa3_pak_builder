@@ -7,6 +7,8 @@ use std::f32::consts::{FRAC_PI_2, FRAC_PI_3, PI};
 
 /// More of these at once and everything hangs anew.
 const MOST: u32 = 8;
+/// How much of a tick's way the clothes feel at least, in a long fall too, and at most.
+const WIND: [f32; 2] = [0.04, 0.25];
 const BONES: usize = 17;
 
 #[derive(Default, Deserialize)]
@@ -740,12 +742,13 @@ impl Garments {
                 60
             }
         };
-        // (one who is put elsewhere takes them along)
+        // (one who is put elsewhere takes them along, and one who falls fast: they would stand straight up)
         let by = self.last.map_or(Vec3::ZERO, |l| hips - l.1);
-        if steps <= MOST && by.length() > 0.25 {
+        let far = by - by.clamp_length_max((WIND[1] - by.length()).max(WIND[0]));
+        if steps <= MOST && far != Vec3::ZERO {
             let states =
                 self.chains.iter_mut().map(|c| &mut c.state).chain(self.cloths.iter_mut().map(|c| &mut c.state));
-            states.flatten().for_each(|n| n.pos += by);
+            states.flatten().for_each(|n| n.pos += far);
         }
         self.last = Some((tick, hips));
         // (standing still they are placed all the same: the bones may have moved)
@@ -815,6 +818,19 @@ impl Garments {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_fall_does_not_turn_clothes_up() {
+        let chain = serde_json::json!({"chains": [{"mode": 1, "seg": 0.1, "gravity": 0.007, "inertia": 0.3,
+            "damping": 0.92, "pull": [0., -0.03, 0.], "decay": 0.5, "stiffness": 0., "cap": 0.075, "shapes": [],
+            "first": 17, "joint": 2, "attach": [0.31, 0., 0.], "nodes": 4, "ends": true}]});
+        let mut g = Garments::new(&chain, vec![Vec3::ZERO; 21]).unwrap();
+        for t in 1..60 {
+            let mut world = vec![Mat4::from_translation(Vec3::Y * (90. - 0.33 * t as f32)); 21];
+            g.act(&mut world, t, 0.);
+            assert!(world[20].w_axis.y < world[2].w_axis.y, "{t}");
+        }
+    }
 
     #[test]
     fn a_chain_hangs_and_swings() {

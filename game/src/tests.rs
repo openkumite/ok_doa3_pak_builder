@@ -447,9 +447,11 @@ fn walls_burst_in_a_fall() -> Result<()> {
             let mut f = Fight::new(Mode::Watch, &[n % all.len(), (n + 1) % all.len()], Rules::default());
             f.stand(ground.clone());
             f.phase = Phase::Play;
-            if !f.throw_over(all, edge) {
+            let mut rolls = f.clone();
+            if !f.throw_over(all, edge, false) {
                 continue;
             }
+            ensure!(!rolls.throw_over(all, edge, true), "{}: one who rolls goes over at {}", arena.id, edge.0);
             let panels = ground.panel(edge.0).is_some();
             let gone = (0..300).any(|_| f.tick(all, &Input::default()) == Event::Drop);
             ensure!(gone, "{}: nobody falls at {}", arena.id, edge.0);
@@ -499,7 +501,7 @@ fn lorelei_goes_down_over_the_roof() -> Result<()> {
             let mut f = Fight::new(Mode::Watch, &[0, 1], Rules::default());
             f.stand(ground.clone());
             f.phase = Phase::Play;
-            if f.throw_over(&app.data.fighters, edge) {
+            if f.throw_over(&app.data.fighters, edge, false) {
                 (app.session.arena, app.session.below, app.session.game) = (k, None, Some(f));
                 let next = app.session.next(&app.data)?.context("nothing below")?;
                 ways.insert((arena.id.as_str(), app.data.arenas[next].id.as_str()));
@@ -636,7 +638,9 @@ fn everybody_fights() -> Result<()> {
             let from = f.players.iter().map(|p| p.pos).collect::<Vec<_>>();
             let event = f.tick(all, &Input::default());
             let ground = f.ground.clone().context("no ground")?;
-            let inside = !matches!(f.phase, Phase::Ready(_) | Phase::Drop(..));
+            // (a replay starts and ends somewhere else)
+            let jumps = matches!(f.phase, Phase::Ready(_) | Phase::Drop(..) | Phase::Replay(_));
+            let inside = !jumps && !matches!(f.phase, Phase::Result(n) if n == crate::fight::REPLAY + 1);
             for (p, from) in f.players.iter().zip(from).filter(|_| inside) {
                 assert_eq!(ground.free(from, p.pos), 1., "{id} goes through a wall at {}", p.pos);
             }
