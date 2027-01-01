@@ -54,6 +54,8 @@ pub const PANEL: u8 = 1;
 pub const DEBRIS: u8 = 2;
 /// A letter of a neon sign high over the arena: it bursts as somebody falls past it.
 pub const LETTER: u8 = 3;
+/// The tower's window, seen from below as they fall out of it.
+pub const PANE: u8 = 4;
 /// A pillar, a tree, a vase.
 #[derive(Clone, Deserialize)]
 pub struct Post {

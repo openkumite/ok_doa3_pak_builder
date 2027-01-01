@@ -661,13 +661,15 @@ impl Model {
             let (start, count) = (p.first_index as usize, p.count as usize);
             let points = m.indices.get(start..start + count).context("bad points")?.to_vec();
             p.first_index = m.indices.len() as u32;
+            // (the vertices are where their node puts them)
+            let size = m.nodes[p.node as usize].s;
             for (n, &i) in points.iter().step_by(2).enumerate() {
                 let (v, first) = (*m.vertices.get(i as usize).context("bad point")?, m.vertices.len() as u32);
                 for (x, y) in [(0., 0.), (1., 0.), (1., 1.), (0., 1.)] {
                     let mut v = v;
                     // (the flakes do not turn: half of them lie across, so that some are seen from any side)
-                    v.pos[n % 2 * 2] += (x - 0.5) * 0.05;
-                    v.pos[1] += (y - 0.5) * 0.05;
+                    v.pos[n % 2 * 2] += (x - 0.5) * 0.05 * size.x;
+                    v.pos[1] += (y - 0.5) * 0.05 * size.y;
                     v.uv = [x, 1. - y];
                     m.vertices.push(v);
                 }
@@ -803,6 +805,7 @@ impl Model {
             let bare = look["alphaMode"].is_null() && p.texture.is_some_and(|t| skins.get(t).is_some_and(|s| *s));
             let factor =
                 [0, 1, 2, 3].map(|c| look["pbrMetallicRoughness"]["baseColorFactor"][c].as_f64().unwrap_or(1.) as f32);
+            let fogged = if info.number(node, "clear").is_some() { 0. } else { 16. };
             let mut vertices: Vec<_> = m
                 .vertices
                 .get(lo..=hi)
@@ -828,7 +831,7 @@ impl Model {
                         _ => [1.; 4],
                     };
                     // (16: in the fog, where there is one)
-                    Vertex { pos: v.pos, normal: Vec3::from(v.normal).extend(16.).into(), uv: v.uv, color, material }
+                    Vertex { pos: v.pos, normal: Vec3::from(v.normal).extend(fogged).into(), uv: v.uv, color, material }
                 })
                 .collect();
             let mut indices: Vec<_> = ix.iter().map(|i| i - lo as u32).collect();
@@ -1241,21 +1244,16 @@ pub fn cards(eye: Vec3, target: Vec3, lit: Vec3, all: &[Puff]) -> (Vec<Vertex>, 
                 flash = Some((color, p.at));
             }
             Fx::Burst => {
-                // (a flash, and smoke that grows in its light)
-                let at = p.at + axes[2] * 0.3;
-                let (from, there) = small(3);
-                let color = Vec3::new(1.3, 1.6, 2.2) * (1. - age / 14.).max(0.);
-                let q = card(axes, at, Vec2::splat(2.2), from, there, color.extend(1.));
-                light.extend([q[0], q[1], q[2], q[0], q[2], q[3]]);
+                // (white-hot, then smoke that grows and drifts; the picture itself is brown)
+                let at = p.at + Vec3::new(0., 0.01, 0.02) * age;
+                let hot = (1. - age / 26.).max(0.);
+                let smoke = (Vec3::new(1.1, 1.5, 2.1) * (0.8 + 3. * hot)).extend(left * (0.45 + 0.55 * hot));
                 let (from, there) = small(0);
-                over.extend(card(
-                    axes,
-                    at,
-                    Vec2::splat(1. + age / 25.),
-                    from,
-                    there,
-                    Vec4::new(1., 1., 1., left * 0.9),
-                ));
+                over.extend(card(axes, at, Vec2::splat(1.1 + age / 20.), from, there, smoke));
+                let (from, there) = small(3);
+                let glow = (Vec3::new(0.7, 0.9, 1.6) * hot).extend(1.);
+                let q = card(axes, at + axes[2] * 0.3, Vec2::splat(1.2), from, there, glow);
+                light.extend([q[0], q[1], q[2], q[0], q[2], q[3]]);
                 flash = Some((Vec3::splat(1.5) * left, p.at));
             }
             Fx::Splash => {

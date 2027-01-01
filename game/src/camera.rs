@@ -12,6 +12,27 @@ const HIGH: f32 = 0.925;
 /// How near a wall it gets.
 const CLEAR: f32 = 0.35;
 
+/// The fall down the tower, as films of the game show it: ticks, where the camera is, how far it is turned to the right
+/// from looking along -x, and up. (at 77 it cuts)
+const TOWER: [(u16, [f32; 5]); 15] = [
+    (0, [-4.5, -5.4, -29.6, -1.94, 0.49]),
+    (27, [-6.6, -17., -39.7, -1.95, 0.69]),
+    (76, [-10.9, -22.9, -42.8, -2.14, 0.75]),
+    (77, [3.2, -46.5, -33.2, -0.21, 1.31]),
+    (93, [3.8, -50.7, -33.4, -0.2, 1.26]),
+    (101, [4.2, -52.9, -33.7, -0.2, 1.22]),
+    // (past a shop's sign that hangs at 4.8)
+    (115, [4.3, -57., -33.8, -0.19, 1.15]),
+    (137, [4.3, -60.6, -34.4, -0.22, 1.05]),
+    (145, [4.3, -61., -34.4, -0.2, 0.94]),
+    (155, [4.4, -61., -34.3, -0.15, 0.82]),
+    (162, [4.5, -61., -34.1, -0.08, 0.68]),
+    (172, [5., -61., -33.8, 0.05, 0.38]),
+    (180, [6.5, -61., -33.5, 0.14, 0.15]),
+    (188, [9., -61., -33.2, 0.18, 0.06]),
+    (196, [11.5, -61., -33., 0.2, 0.03]),
+];
+
 #[derive(Clone, Copy)]
 pub struct Camera {
     pub eye: Vec3,
@@ -210,19 +231,15 @@ impl Camera {
         self.target += (target - self.target) * part;
         (self.turn, self.set) = (0., true);
     }
-    /// From below at who falls past the sign, and down to the street with them.
-    /// At first, `high`, it stands under the tower's dome.
-    pub fn below(&mut self, falls: Vec3, floor: f32, high: bool) {
-        let (eye, target) = if high {
-            (Vec3::new(-5., -12., -36.), Vec3::new(1.5, 2., -16.))
-        } else {
-            let eye = Vec3::new(falls.x + 4.5, (falls.y - 6.).max(floor + 1.3), falls.z + 1.5);
-            (eye, falls + Vec3::Y * ((falls.y - floor) / 20.).min(1.5))
-        };
-        let part = if self.set { 0.25 } else { 1. };
-        self.eye += (eye - self.eye) * part;
-        self.target += (target - self.target) * part;
-        (self.turn, self.set) = (0., true);
+    /// Tick `t` of the fall down the tower: from below at its window, then down along the sign, and along the street.
+    pub fn below(&mut self, t: u16) {
+        let i = TOWER.partition_point(|k| k.0 <= t).clamp(1, TOWER.len() - 1);
+        let ((from, a), (to, b)) = (TOWER[i - 1], TOWER[i]);
+        let part = (f32::from(t - from) / f32::from(to - from)).min(1.);
+        let [x, y, z, round, up]: [f32; 5] = std::array::from_fn(|i| a[i] + (b[i] - a[i]) * part);
+        self.eye = Vec3::new(x, y, z);
+        self.target = self.eye + Vec3::new(-round.cos() * up.cos(), up.sin(), -round.sin() * up.cos()) * 10.;
+        (self.fov, self.turn, self.set) = (FOV, 0., true);
     }
     /// Whether it has come to the other side of the two: from now on it counts from there, on the line turned round.
     pub fn swap(&mut self) -> bool {

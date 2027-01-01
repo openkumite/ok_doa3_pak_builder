@@ -470,7 +470,8 @@ fn walls_burst_in_a_fall() -> Result<()> {
                     let most = (0..230).map(|_| (f.tick(all, &Input::default()), f.broken.count_ones()).1);
                     let most: Vec<_> = most.collect();
                     ensure!(most.windows(2).all(|w| w[1] - w[0] < 2), "{most:?}");
-                    ensure!(f.broken.count_ones() as usize == letters, "{:b} burst", f.broken);
+                    // (and the window they came out of)
+                    ensure!(f.broken.count_ones() as usize == letters + 1, "{:b} burst", f.broken);
                     ensure!(time - f.time < 100 && f.players.iter().all(|p| p.height < 1.), "still up there");
                     came += letters;
                     continue;
@@ -484,6 +485,29 @@ fn walls_burst_in_a_fall() -> Result<()> {
         println!("{}: {burst} burst, {came} came down", arena.id);
     }
     ensure!(burst > 5 && came > 5, "{burst} burst, {came} came down");
+    Ok(())
+}
+/// Off Lorelei's balcony one falls onto the roof, and from there into the courtyard or onto the terrace.
+#[test]
+fn lorelei_goes_down_over_the_roof() -> Result<()> {
+    let Some(mut app) = open()? else { return Ok(()) };
+    app.session.page = Page::Battle;
+    let mut ways = std::collections::BTreeSet::new();
+    for (k, arena) in app.data.arenas.iter().enumerate().filter(|a| a.1.id.starts_with("cas")) {
+        let ground = arena.ground()?;
+        for edge in ground.edges() {
+            let mut f = Fight::new(Mode::Watch, &[0, 1], Rules::default());
+            f.stand(ground.clone());
+            f.phase = Phase::Play;
+            if f.throw_over(&app.data.fighters, edge) {
+                (app.session.arena, app.session.below, app.session.game) = (k, None, Some(f));
+                let next = app.session.next(&app.data)?.context("nothing below")?;
+                ways.insert((arena.id.as_str(), app.data.arenas[next].id.as_str()));
+            }
+        }
+    }
+    let all = [("cas", "cas1"), ("cas1", "cas2"), ("cas1", "cas3"), ("cas2", "cas3"), ("cas3", "cas4")];
+    ensure!(ways.iter().eq(&all), "{ways:?}");
     Ok(())
 }
 /// In a tag battle every fighter has a throw with every partner: that one comes, stays, and the other goes.

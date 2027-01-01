@@ -9,7 +9,7 @@ use crate::{
     camera::{Camera, Shot},
     commands::{self, AHEAD, BACK, DOWN, F, K, Now, P, Ring, UP, Way},
     data::{Bones, Fighter, Keys, Look, NONE, Paired, Reaction, Show, Stomp, Walled, ground, op, react, state},
-    ground::{DEBRIS, Ground, LETTER, PANEL, Stop},
+    ground::{DEBRIS, Ground, LETTER, PANE, PANEL, Stop},
 };
 use glam::{Quat, Vec2, Vec3, Vec3Swizzles};
 use kumite_sdk::{Input, Key, button};
@@ -37,11 +37,21 @@ const AWAY: [f32; 3] = [1.35, 0., -1.3];
 /// What a long fall takes from the speed up in a tick, and how fast it gets.
 const DEEP: f32 = 0.003;
 const FAST: f32 = -0.35;
-/// Past a sign they fall from so high to so high at the tower's windows, then past the sign itself, each so fast; the
-/// next one is so much higher; and how high the last of it begins.
-const TOWER: [(f32, f32, f32); 2] = [(66., 46., -0.5), (32., LOW_AIR, -0.25)];
+/// The fall down the tower, in ticks as the game has it: the picture cuts from its burst window to the street, they are
+/// past the sign, and the camera is down there.
+const CUT: u16 = 77;
+const LAST: u16 = 166;
+const SEEN: u16 = 195;
+/// Where they are at a tick of it.
+fn sunk(t: u16) -> Vec3 {
+    if t < CUT {
+        Vec3::new(-0.5, 4., -19.) + Vec3::new(-0.085, -0.5, -0.48) * f32::from(t)
+    } else {
+        Vec3::new(-0.35, -31.2 - 0.3 * f32::from(t - CUT), -32.6)
+    }
+}
+/// How high the last of it begins, and how much higher the next one is then.
 const NEXT: f32 = 9.;
-const WINDOW: Vec2 = Vec2::new(1., -19.5);
 const LOW_AIR: f32 = 4.5;
 /// The frame of `common::LEAP` that leaves the floor, and how: up, ahead.
 const LEAPS: u16 = 20;
@@ -1150,6 +1160,8 @@ pub struct Fight {
     /// Which of the arena's things are no more, a bit for each; those that were hit, and how many ticks ago.
     pub broken: u64,
     pub blows: Vec<(usize, u32)>,
+    /// The ticks somebody has been falling down the tower.
+    sunk: Option<u16>,
     /// How long the camera shakes yet.
     pub shake: u8,
     /// Where the one who falls went over, and the way back from there.
@@ -1215,7 +1227,7 @@ const INTROS: [(Look, Look, u32); 2] = [
     ([-900., -3600., 35.5, 1.9, 0., -0.1, 0.], [-900., -1500., 35.5, 1.9, 0., -0.1, 0.], INTRO as u32),
 ];
 /// So many puffs at once.
-pub const PUFFS: usize = 24;
+pub const PUFFS: usize = 48;
 
 impl Fight {
     pub fn new(mode: Mode, ids: &[usize], rules: Rules) -> Self {
@@ -1260,6 +1272,7 @@ impl Fight {
             word: None,
             broken: 0,
             blows: vec![],
+            sunk: None,
             shake: 0,
             edge: (Vec2::ZERO, Vec2::X),
             quiet: 0,
@@ -1767,40 +1780,44 @@ impl Fight {
 
     /// Whether somebody still falls past the arena's sign: then its letters burst one by one.
     fn sinks(&mut self) -> bool {
-        let Some(g) = self.ground.clone().filter(|g| g.things.iter().any(|t| t.kind == LETTER)) else { return false };
-        let Some(p) = self.players.iter_mut().find(|p| p.sinks()) else { return false };
-        let (y, height) = (p.floor + p.height, p.height);
-        // (right before its letters, over the street on to its middle; but first out of the tower's window)
-        let sign = g.things.iter().find(|t| t.kind == LETTER).map_or(g.start, |t| t.at + Vec2::X * 1.1);
-        let falls = p.rise == TOWER[0].2;
-        let high = falls && height > TOWER[0].1;
-        p.pos = if high { WINDOW } else { sign.lerp(g.start, ((20. - height) / 18.).clamp(0., 1.)) };
-        p.stood = p.pos;
-        p.face = Vec2::from_angle(0.03).rotate(p.face);
-        if falls && !high {
-            for p in &mut self.players {
-                (p.height, p.rise) = (p.height + TOWER[1].0 - height, TOWER[1].2);
+        let (Some(t), Some(g)) = (self.sunk, self.ground.clone()) else { return false };
+        self.sunk = (t < SEEN).then_some(t + 1);
+        if t >= LAST {
+            return false;
+        }
+        let at = sunk(t);
+        for p in &mut self.players {
+            let falls = p.sinks();
+            if falls {
+                (p.pos, p.height) = (Vec2::new(at.x, at.z), at.y - p.floor);
+                p.stood = p.pos;
+                p.face = Vec2::from_angle(0.03).rotate(p.face);
             }
-            self.camera.cut();
+            if t + 1 == LAST {
+                p.height = LOW_AIR + if falls { 0. } else { NEXT };
+                (p.rise, p.pull) = (-0.3, PLAIN);
+            }
         }
         for (k, t) in g.things.iter().enumerate() {
             let now = match t.kind {
-                LETTER => y < t.high,
+                // (it bursts ahead of them)
+                LETTER => at.y < t.high + 3.,
                 // (it comes down with them)
-                DEBRIS => height < 13. && self.blows.iter().all(|b| b.0 != k),
+                DEBRIS => at.y - g.height(g.start) < 13. && self.blows.iter().all(|b| b.0 != k),
                 _ => false,
             };
             if now && self.broken >> k & 1 == 0 {
                 self.smash(k);
                 if t.kind == LETTER {
                     self.cues.push(Cue::Common(CRASH));
-                    let at = Vec3::new(t.at.x + 0.4, t.high, t.at.y);
-                    for (n, by) in
-                        [Vec3::ZERO, Vec3::new(0.3, 0.9, 0.8), Vec3::new(0.2, -0.7, -0.9)].into_iter().enumerate()
-                    {
-                        self.puffs.push(Puff { kind: Fx::Burst, at: at + by, age: 4 * n as u16 });
-                    }
                 }
+            }
+            // (one blast after the other, all over it)
+            let age = self.blows.iter().find(|b| b.0 == k && t.kind == LETTER).map_or(99, |b| b.1);
+            if age < 24 && age % 2 == 0 {
+                let any = |i: u32| ((age * 5 + i + k as u32 * 7) as f32 * 1.7).sin() * 0.5;
+                let at = Vec3::new(t.at.x + 0.6 + any(0), t.high + 3. * any(1), t.at.y + 2.6 * any(2));
+                self.puff(Fx::Burst, at);
             }
         }
         true
@@ -2430,9 +2447,9 @@ impl Fight {
     pub fn land(&mut self, all: &[Fighter], g: Arc<Ground>, damage: u16) {
         let Phase::Drop(i, _) = self.phase else { return };
         self.phase = Phase::Play;
-        let line = g.line;
-        // (right before its letters)
-        let sign = g.things.iter().find(|t| t.kind == LETTER).map(|t| t.at + Vec2::X * 1.1);
+        let sign = g.things.iter().find(|t| t.kind == LETTER);
+        // (the camera comes down looking along the street)
+        let line = if sign.is_some() { Vec2::NEG_Y } else { g.line };
         // (round the one who fell)
         let (after, mut ways) = (self.after(i), [0., 0.9, -0.9].into_iter());
         let mut order: Vec<_> = (0..self.players.len()).collect();
@@ -2455,8 +2472,7 @@ impl Fight {
                 }
                 if sign.is_some() {
                     // (they hang in the air until the last of it)
-
-                    p.still = TOWER.iter().map(|t| (t.1 - t.0) / t.2).sum::<f32>() as _;
+                    p.still = LAST as _;
                 }
                 // (nobody is beaten by a fall)
                 p.hp = p.hp.saturating_sub(damage).max(1);
@@ -2466,12 +2482,10 @@ impl Fight {
                 p.frame = 63;
                 p.heard = 63;
             }
-            if let Some(at) = sign {
-                height = TOWER[0].0 + if k == i { 0. } else { NEXT };
-                (p.rise, p.pull) = (TOWER[0].2, [0., 0., 1., 0.]);
-                if k == i {
-                    (p.pos, p.stood) = (at, at);
-                }
+            if sign.is_some() {
+                // (the others out of sight)
+                height = 200.;
+                (p.rise, p.pull) = (0., [0., 0., 1., 0.]);
             }
             (p.was, p.height) = (None, height);
         }
@@ -2484,11 +2498,13 @@ impl Fight {
         (self.broken, self.blows) = (0, vec![]);
         // (from roof to roof there is no wall to come down)
         let again = g.falls.as_ref().is_some_and(|f| self.ground.as_ref().is_some_and(|g| f.to.contains(&g.id)));
-        let debris: Vec<_> = (0..g.things.len()).filter(|&k| g.things[k].kind == DEBRIS && !again).collect();
+        let now = if sign.is_some() { PANE } else { DEBRIS };
+        let comes: Vec<_> = (0..g.things.len()).filter(|&k| g.things[k].kind == now && !again).collect();
+        self.sunk = sign.map(|_| 0);
         self.ground = Some(g);
-        if sign.is_none() {
-            debris.into_iter().for_each(|k| self.smash(k));
-        }
+        comes.into_iter().for_each(|k| self.smash(k));
+        // (the first one is there at once)
+        self.sinks();
         // (the first picture there is seen from there)
         self.film(all);
     }
@@ -2497,6 +2513,15 @@ impl Fight {
         let by = self.players[i].by;
         let up = |j: usize| j != i && self.players[j].hp > 0;
         if up(by) { by } else { (0..self.players.len()).find(|&j| up(j)).unwrap_or(by) }
+    }
+    /// Whether one falls out of a window of the tower, from where there is another way down too.
+    fn window(&self) -> bool {
+        let two = |g: &Arc<Ground>| g.falls.as_ref().is_some_and(|f| f.to.len() > 1) && g.panel(self.edge.0).is_some();
+        self.ground.as_ref().is_some_and(two)
+    }
+    /// How much the way over the edge is the way to `to`, -1 to 1.
+    pub fn heads(&self, to: Vec2) -> f32 {
+        (self.edge.0 - to).normalize_or_zero().dot(self.edge.1)
     }
     /// Whether one falls where no wall bursts.
     pub fn inside(&self) -> bool {
@@ -2535,6 +2560,10 @@ impl Fight {
             high: 0.,
         };
         if let Phase::Drop(i, _) = self.phase {
+            // (out of the tower's window one is seen from where the fight was)
+            if self.window() {
+                return;
+            }
             let after = self.after(i);
             let p = &self.players[after];
             let above = Vec3::new(p.pos.x, p.floor + p.height, p.pos.y);
@@ -2544,8 +2573,8 @@ impl Fight {
             self.camera.over(above, p.floor, way, self.players[i].bones(all)[2].1, past, ground);
             return;
         }
-        if let Some(p) = self.players.iter().find(|p| p.sinks()) {
-            self.camera.below(p.bones(all)[2].1, p.floor, p.rise == TOWER[0].2);
+        if let Some(t) = self.sunk {
+            self.camera.below(t);
             return;
         }
         match self.phase {
@@ -3010,7 +3039,8 @@ impl Fight {
                     self.smash(k);
                 }
                 // the picture cuts to the arena below in the middle of the fall (at last also if the other does not come)
-                let gone = self.players[after].height < -2. || n > 240;
+                let out = self.window() && self.blows.iter().any(|b| b.1 >= 20);
+                let gone = self.players[after].height < -2. || n > 240 || out;
                 return if gone { Event::Drop } else { Event::None };
             }
         };
