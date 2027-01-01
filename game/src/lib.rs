@@ -112,7 +112,7 @@ pub struct Arena {
     sounds: Vec<ambience::Sound>,
     /// What stands there by itself, and the model with the pieces it leaves.
     #[serde(default)]
-    things: Vec<ground::Post>,
+    pub things: Vec<ground::Post>,
     pub pieces: Option<String>,
 }
 /// Towards each light and its color, the strongest first; the fog's color and from where to where it thickens.

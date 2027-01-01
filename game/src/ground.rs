@@ -21,6 +21,7 @@ const BESIDE: f32 = 0.3;
 /// Water on the floor.
 const WATER: u16 = 6;
 
+#[derive(Clone)]
 pub struct Ground {
     /// The arena's id.
     pub id: String,

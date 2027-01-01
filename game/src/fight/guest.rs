@@ -1,6 +1,7 @@
 //! A fighter of this game in a match with those of others. The one they face is known here only by what a `View` says
 //! of them, which the second player of the fight stands for: built as the guest is, and doing a like thing.
 use super::*;
+use crate::ground::Post;
 use anyhow::{Context, Result, ensure};
 use glam::Mat4;
 use ok_doa3_converter::character::{I3, NBONES, PARENT, bind_skeleton};
@@ -9,6 +10,7 @@ use ok_pak_common::{
     rig::{Joint, Rig},
     versus::{self, Attack, Contact, Grab, Impulse, Level, Sweep, View},
 };
+use std::path::Path;
 
 /// The fighter in the list the fight is given: there is no other.
 const ME: usize = 0;
@@ -112,18 +114,92 @@ fn flight(l: &Launch) -> (f32, f32) {
     (far, top)
 }
 
+fn rig(f: &Fighter, stance: &Bones) -> Result<Rig> {
+    let bind = bind_skeleton(&f.skeleton).map(|b| Mat4::from_cols_array(&b.unwrap_or(I3).mat4_colmajor()));
+    // (as high as the lower foot has it when they stand)
+    let low = |y: [f32; 2]| y[0].min(y[1]);
+    let up = low(FEET.map(|n| stance[n].1.y)) - low(FEET.map(|n| bind[n].w_axis.y));
+    let bind = bind.map(|m| Mat4::from_translation(Vec3::Y * up) * m).to_vec();
+    let mut kind = vec![None; NBONES];
+    JOINTS.iter().for_each(|&(joint, n)| kind[n] = Some(joint));
+    let rig = Rig::new(bind, PARENT.to_vec(), kind, 1., None);
+    ensure!(rig.legs().is_some(), "no legs");
+    Ok(rig)
+}
+
+/// A fall into another arena as this game has it, for a match with those of other games: who falls lies there in the end.
+pub struct Plunge {
+    pub rig: Rig,
+    pub ticks: Vec<Instant>,
+    /// In which of them they lie on the floor: after that only the camera moves.
+    pub lands: usize,
+}
+/// A tick of it.
+pub struct Instant {
+    /// The bones about `at`.
+    pub bones: Vec<Mat4>,
+    pub at: Vec3,
+    /// From where it is seen, to where, and how wide up and down.
+    pub shot: (Vec3, Vec3, f32),
+    /// What comes down with them, as in `Fight`.
+    pub broken: u64,
+    pub blows: Vec<(usize, u32)>,
+    pub puffs: Vec<Puff>,
+    pub calls: Vec<Call>,
+}
+impl Plunge {
+    /// From `above` down to `below`, struck from `behind` or from the front. `f` is opened.
+    pub fn new(f: Fighter, above: Arc<Ground>, below: Arc<Ground>, behind: bool) -> Result<Self> {
+        let rig = rig(&f, &f.bones(&f.skeleton, f.action(common::STANCE).0, 0, Vec2::ZERO, 0., Vec2::Y))?;
+        let all = [f];
+        let mut fight = Fight::new(Mode::Versus, &[ME; 2], Rules::default());
+        fight.edge = (above.start, if behind { -fight.players[0].face } else { fight.players[0].face });
+        (fight.phase, fight.ground) = (Phase::Drop(0, 0), Some(above));
+        fight.land(&all, below.clone(), 0);
+        let (mut ticks, mut lands) = (vec![], None);
+        while ticks.len() < 600 {
+            let p = &fight.players[0];
+            let at = on(p.pos, p.floor + p.height);
+            let bones = p.seen(&all).iter().map(|b| Mat4::from_rotation_translation(b.0, b.1 - at)).collect();
+            let calls = fight.cues.iter().flat_map(|cue| match *cue {
+                Cue::Common(id) if id != NONE => vec![(format!("fight_se_{id:03}"), LOUD[0])],
+                Cue::Thing(k) => crash(&below.things[k]),
+                // (who falls has a voice of their own)
+                _ => vec![],
+            });
+            ticks.push(Instant {
+                bones,
+                at,
+                shot: (fight.camera.eye, fight.camera.target, fight.camera.fov),
+                broken: fight.broken,
+                blows: fight.blows.clone(),
+                puffs: fight.puffs.clone(),
+                calls: calls.collect(),
+            });
+            if p.doing == Down {
+                lands = lands.or(Some(ticks.len() - 1));
+            }
+            if let (Some(lands), None) = (lands, fight.sunk) {
+                return Ok(Self { rig, ticks, lands });
+            }
+            fight.tick(&all, &Input::default());
+        }
+        anyhow::bail!("the fall into {} has no end", below.id)
+    }
+}
+/// What is heard of a thing of an arena that is hit.
+pub fn crash(t: &Post) -> Vec<Call> {
+    let own = t.sounds.iter().filter_map(|s| Some((Path::new(&s.0).file_stem()?.to_str()?.to_string(), s.1 * LOUD[0])));
+    // (the windows have a sound of their own)
+    let common =
+        (t.kind == 0 || t.kind == PANEL && t.sounds.is_empty()).then(|| (format!("fight_se_{CRASH:03}"), LOUD[0]));
+    own.chain(common).collect()
+}
+
 impl Data {
     fn new(f: Fighter) -> Result<Self> {
         let stance = f.bones(&f.skeleton, f.action(common::STANCE).0, 0, Vec2::ZERO, 0., Vec2::Y);
-        // (as high as the lower foot has it when they stand)
-        let bind = bind_skeleton(&f.skeleton).map(|b| Mat4::from_cols_array(&b.unwrap_or(I3).mat4_colmajor()));
-        let low = |y: [f32; 2]| y[0].min(y[1]);
-        let up = low(FEET.map(|n| stance[n].1.y)) - low(FEET.map(|n| bind[n].w_axis.y));
-        let bind = bind.map(|m| Mat4::from_translation(Vec3::Y * up) * m).to_vec();
-        let mut kind = vec![None; NBONES];
-        JOINTS.iter().for_each(|&(joint, n)| kind[n] = Some(joint));
-        let rig = Rig::new(bind, PARENT.to_vec(), kind, 1., None);
-        ensure!(rig.legs().is_some(), "no legs");
+        let rig = rig(&f, &stance)?;
         // what each attack does to one who stands before it
         let what = |n: usize| {
             let a = &f.attacks[n];
@@ -887,6 +963,43 @@ mod tests {
     }
 
     /// `DOA3_ASSETS`: the pack's folder. Everybody stands, strikes, guards, throws, holds, falls, gets up and wins.
+    /// Every fall ends flat on the floor of the arena below, past the tower's sign too, and is heard.
+    #[test]
+    fn a_fall_ends_flat_on_the_floor() -> Result<()> {
+        let Some(root) = std::env::var_os("DOA3_ASSETS").map(PathBuf::from) else { return Ok(()) };
+        let read = |file: &str| Ok(std::fs::read(root.join(file))?);
+        let catalog = || crate::Catalog::parse(&read("manifest.json")?);
+        let arenas = catalog()?.arenas;
+        let ground = |a: &crate::Arena| {
+            let mut g = Ground::open(&a.floor, &read(&a.floor.file)?)?.with(&a.id, &a.things)?;
+            g.falls = a.falls.clone();
+            Ok::<_, anyhow::Error>(Arc::new(g))
+        };
+        for from in &arenas {
+            for to in from.falls.iter().flat_map(|f| &f.to) {
+                let to = arenas.iter().find(|a| a.id == *to).context("no arena")?;
+                for behind in [false, true] {
+                    let f = catalog()?.fighters.swap_remove(0);
+                    f.open(&read)?;
+                    let below = ground(to)?;
+                    let fall = Plunge::new(f, ground(from)?, below.clone(), behind)?;
+                    let (first, last) = (&fall.ticks[0], &fall.ticks[fall.lands]);
+                    let letters = below.things.iter().filter(|t| t.kind == LETTER).count() as u32;
+                    let high = first.at.y - last.at.y;
+                    println!("{} {} {behind}: {} ticks, {high} m", from.id, to.id, fall.ticks.len());
+                    ensure!(high > if letters > 0 { 20. } else { 4. }, "only {high} m");
+                    ensure!(last.at.y - below.height(flat(last.at)) < 0.01, "in the air");
+                    let high = last.bones.iter().map(|b| b.w_axis.y).fold(f32::MIN, f32::max);
+                    ensure!(high < 0.6, "{high} m high on the floor");
+                    let most = fall.ticks.iter().map(|t| t.broken.count_ones()).max();
+                    ensure!(letters == 0 || most == Some(letters + 1), "{most:?} of {letters} letters");
+                    ensure!(fall.ticks.iter().any(|t| !t.calls.is_empty()), "silent");
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn everybody_fights() {
         let Some(root) = std::env::var_os("DOA3_ASSETS") else { return };
