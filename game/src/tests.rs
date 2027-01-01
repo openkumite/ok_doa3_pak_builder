@@ -208,7 +208,7 @@ fn four(data: &Catalog) -> Result<()> {
 /// The rest needs a real pak: every arena and costume, and matches of all.
 /// The game on the pak `OK_DOA3_PAK` names, with calls as strict as the engine's; without one there is nothing to test.
 /// (each test opens its own: they run beside each other)
-fn open() -> Result<Option<Player>> {
+pub fn open() -> Result<Option<Player>> {
     let Some(path) = std::env::var_os("OK_DOA3_PAK") else { return Ok(None) };
     let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(path)?))?;
     let (mut meshes, mut materials) = (HashMap::new(), std::collections::HashSet::new());
