@@ -1,6 +1,7 @@
 //! A fighter of this game in a match with those of others. The one they face is known here only by what a `View` says
 //! of them, which the second player of the fight stands for: built as the guest is, and doing a like thing.
 use super::*;
+use crate::ground::Post;
 use anyhow::{Context, Result, ensure};
 use glam::Mat4;
 use ok_doa3_converter::character::{I3, NBONES, PARENT, bind_skeleton};
@@ -9,6 +10,7 @@ use ok_pak_common::{
     rig::{Joint, Rig},
     versus::{self, Attack, Contact, Grab, Impulse, Level, Sweep, View},
 };
+use std::path::Path;
 
 /// The fighter in the list the fight is given: there is no other.
 const ME: usize = 0;
@@ -38,6 +40,8 @@ const JOINTS: [(Joint, usize); 15] = [
 const LOUD: [f32; 2] = [crate::VOLUMES[1], crate::VOLUMES[2]];
 /// A foreign fighter has no holds to get out of a stun with: no stun is longer, in ticks.
 const LONGEST: u32 = 45;
+/// For how many ticks after an attack the other is open to a blow, as the computer sees it.
+const ENDS: u32 = 12;
 
 /// A file of the pack to hear, and how loud.
 pub type Call = (String, f32);
@@ -59,6 +63,10 @@ pub struct Guest {
     /// How many ticks the other is stunned yet by a hit of the guest's, or how long ago it sent them through the air.
     stunned: u32,
     sent: Option<u32>,
+    /// How many ticks ago the other's attack was over, if that is not long ago.
+    ended: u32,
+    /// How many ticks their entrance goes on.
+    entered: Option<u32>,
     /// The one in the hands had so much health when it began; and nobody else knows of it yet.
     pair: Option<i32>,
     caught: bool,
@@ -106,18 +114,92 @@ fn flight(l: &Launch) -> (f32, f32) {
     (far, top)
 }
 
+fn rig(f: &Fighter, stance: &Bones) -> Result<Rig> {
+    let bind = bind_skeleton(&f.skeleton).map(|b| Mat4::from_cols_array(&b.unwrap_or(I3).mat4_colmajor()));
+    // (as high as the lower foot has it when they stand)
+    let low = |y: [f32; 2]| y[0].min(y[1]);
+    let up = low(FEET.map(|n| stance[n].1.y)) - low(FEET.map(|n| bind[n].w_axis.y));
+    let bind = bind.map(|m| Mat4::from_translation(Vec3::Y * up) * m).to_vec();
+    let mut kind = vec![None; NBONES];
+    JOINTS.iter().for_each(|&(joint, n)| kind[n] = Some(joint));
+    let rig = Rig::new(bind, PARENT.to_vec(), kind, 1., None);
+    ensure!(rig.legs().is_some(), "no legs");
+    Ok(rig)
+}
+
+/// A fall into another arena as this game has it, for a match with those of other games: who falls lies there in the end.
+pub struct Plunge {
+    pub rig: Rig,
+    pub ticks: Vec<Instant>,
+    /// In which of them they lie on the floor: after that only the camera moves.
+    pub lands: usize,
+}
+/// A tick of it.
+pub struct Instant {
+    /// The bones about `at`.
+    pub bones: Vec<Mat4>,
+    pub at: Vec3,
+    /// From where it is seen, to where, and how wide up and down.
+    pub shot: (Vec3, Vec3, f32),
+    /// What comes down with them, as in `Fight`.
+    pub broken: u64,
+    pub blows: Vec<(usize, u32)>,
+    pub puffs: Vec<Puff>,
+    pub calls: Vec<Call>,
+}
+impl Plunge {
+    /// From `above` down to `below`, struck from `behind` or from the front. `f` is opened.
+    pub fn new(f: Fighter, above: Arc<Ground>, below: Arc<Ground>, behind: bool) -> Result<Self> {
+        let rig = rig(&f, &f.bones(&f.skeleton, f.action(common::STANCE).0, 0, Vec2::ZERO, 0., Vec2::Y))?;
+        let all = [f];
+        let mut fight = Fight::new(Mode::Versus, &[ME; 2], Rules::default());
+        fight.edge = (above.start, if behind { -fight.players[0].face } else { fight.players[0].face });
+        (fight.phase, fight.ground) = (Phase::Drop(0, 0), Some(above));
+        fight.land(&all, below.clone(), 0);
+        let (mut ticks, mut lands) = (vec![], None);
+        while ticks.len() < 600 {
+            let p = &fight.players[0];
+            let at = on(p.pos, p.floor + p.height);
+            let bones = p.seen(&all).iter().map(|b| Mat4::from_rotation_translation(b.0, b.1 - at)).collect();
+            let calls = fight.cues.iter().flat_map(|cue| match *cue {
+                Cue::Common(id) if id != NONE => vec![(format!("fight_se_{id:03}"), LOUD[0])],
+                Cue::Thing(k) => crash(&below.things[k]),
+                // (who falls has a voice of their own)
+                _ => vec![],
+            });
+            ticks.push(Instant {
+                bones,
+                at,
+                shot: (fight.camera.eye, fight.camera.target, fight.camera.fov),
+                broken: fight.broken,
+                blows: fight.blows.clone(),
+                puffs: fight.puffs.clone(),
+                calls: calls.collect(),
+            });
+            if p.doing == Down {
+                lands = lands.or(Some(ticks.len() - 1));
+            }
+            if let (Some(lands), None) = (lands, fight.sunk) {
+                return Ok(Self { rig, ticks, lands });
+            }
+            fight.tick(&all, &Input::default());
+        }
+        anyhow::bail!("the fall into {} has no end", below.id)
+    }
+}
+/// What is heard of a thing of an arena that is hit.
+pub fn crash(t: &Post) -> Vec<Call> {
+    let own = t.sounds.iter().filter_map(|s| Some((Path::new(&s.0).file_stem()?.to_str()?.to_string(), s.1 * LOUD[0])));
+    // (the windows have a sound of their own)
+    let common =
+        (t.kind == 0 || t.kind == PANEL && t.sounds.is_empty()).then(|| (format!("fight_se_{CRASH:03}"), LOUD[0]));
+    own.chain(common).collect()
+}
+
 impl Data {
     fn new(f: Fighter) -> Result<Self> {
         let stance = f.bones(&f.skeleton, f.action(common::STANCE).0, 0, Vec2::ZERO, 0., Vec2::Y);
-        // (as high as the lower foot has it when they stand)
-        let bind = bind_skeleton(&f.skeleton).map(|b| Mat4::from_cols_array(&b.unwrap_or(I3).mat4_colmajor()));
-        let low = |y: [f32; 2]| y[0].min(y[1]);
-        let up = low(FEET.map(|n| stance[n].1.y)) - low(FEET.map(|n| bind[n].w_axis.y));
-        let bind = bind.map(|m| Mat4::from_translation(Vec3::Y * up) * m).to_vec();
-        let mut kind = vec![None; NBONES];
-        JOINTS.iter().for_each(|&(joint, n)| kind[n] = Some(joint));
-        let rig = Rig::new(bind, PARENT.to_vec(), kind, 1., None);
-        ensure!(rig.legs().is_some(), "no legs");
+        let rig = rig(&f, &stance)?;
         // what each attack does to one who stands before it
         let what = |n: usize| {
             let a = &f.attacks[n];
@@ -155,7 +237,7 @@ impl Guest {
         ensure!(id < catalog.fighters.len(), "no such fighter");
         let fighter = catalog.fighters.swap_remove(id);
         fighter.open(read)?;
-        let mut fight = Fight::new(Mode::Watch, &[ME; 2], Rules::default());
+        let mut fight = Fight::new(Mode::Watch, &[ME; 2], Rules { skill: 2, ..Rules::default() });
         fight.phase = Phase::Play;
         fight.com = [false; 4];
         fight.seed += 40503 * id as u32;
@@ -165,6 +247,8 @@ impl Guest {
             health: 10000,
             stunned: 0,
             sent: None,
+            ended: 0,
+            entered: None,
             pair: None,
             caught: false,
             pad: 0,
@@ -257,7 +341,7 @@ impl Guest {
         self.fight.cues.clear();
         self.fight.think = [0; 4];
         (self.stunned, self.sent, self.pair, self.caught) = (0, None, None, false);
-        (self.last, self.push) = (None, (Vec2::ZERO, 0));
+        (self.last, self.push, self.entered) = (None, (Vec2::ZERO, 0), None);
         self.calls.clear();
     }
     /// How long it takes, in ticks.
@@ -273,6 +357,23 @@ impl Guest {
         self.fight.players[0].action = common::STANCE;
         self.fight.players[0].was = None;
         u32::from(long) + 30
+    }
+    /// The same before the first round, with what they say; 0: they have no entrance.
+    pub fn enter(&mut self, at: Vec3, forward: Vec3) -> u32 {
+        self.pose(at, forward);
+        let data = self.data.clone();
+        if !self.fight.show(&data.all, 0, false) {
+            return 0;
+        }
+        self.entered = Some(0);
+        INTRO.into()
+    }
+    /// The camera of the entrance that goes on, of who stands on the left or on the right: from where, to where, and how
+    /// wide up and down.
+    pub fn shot(&self, seat: usize) -> Option<(Vec3, Vec3, f32)> {
+        let (n, p, mut c) = (self.entered?, self.me(), Camera::default());
+        c.show(on(p.pos, p.floor + CHEST), p.floor, p.face, &INTROS[seat % 2..=seat % 2], n, None);
+        Some((c.eye, c.target, c.fov))
     }
     pub fn reset(&mut self, at: Vec3, other: Vec3) {
         self.health = 10000;
@@ -326,7 +427,7 @@ impl Guest {
             b.juggled = 0;
         }
         let stands = usize::from(other.crouch);
-        let mut frame = 0;
+        let (mut frame, mut ended) = (0, 0);
         (b.doing, b.action) = match () {
             _ if other.down => (Down, common::LIE.start),
             _ if sent => (Fall, NONE),
@@ -345,12 +446,18 @@ impl Guest {
                 (Attack, action)
             }
             _ if other.guard => (Free, common::GUARD[stands]),
+            // (its own game does not say how long it takes them to end an attack)
+            _ if b.doing == Attack && b.frame > f.frames(b.action)[0] && self.ended < ENDS => {
+                self.ended += 1;
+                (frame, ended) = (f.length(f.action(b.action).0), self.ended);
+                (Attack, b.action)
+            }
             _ if other.crouch => (Free, common::CROUCH[0]),
             _ => (Free, common::STANCE),
         };
         b.lie = if other.down { b.lie.saturating_add(1) } else { 0 };
         b.motion = if b.action == NONE { f.action(common::STANCE).0 } else { f.action(b.action).0 };
-        b.frame = frame;
+        (b.frame, self.ended) = (frame, ended);
     }
 
     /// `pad`: of the thrower, for what a throw goes on with.
@@ -391,6 +498,7 @@ impl Guest {
         self.mirror(other);
         self.steer(pad, axis);
         self.fight.phase = Phase::Play;
+        self.entered = self.entered.map(|n| n + 1);
         let held = match fights {
             true if self.fight.com[0] => self.fight.ai(all, 0),
             true => self.pad,
@@ -855,6 +963,43 @@ mod tests {
     }
 
     /// `DOA3_ASSETS`: the pack's folder. Everybody stands, strikes, guards, throws, holds, falls, gets up and wins.
+    /// Every fall ends flat on the floor of the arena below, past the tower's sign too, and is heard.
+    #[test]
+    fn a_fall_ends_flat_on_the_floor() -> Result<()> {
+        let Some(root) = std::env::var_os("DOA3_ASSETS").map(PathBuf::from) else { return Ok(()) };
+        let read = |file: &str| Ok(std::fs::read(root.join(file))?);
+        let catalog = || crate::Catalog::parse(&read("manifest.json")?);
+        let arenas = catalog()?.arenas;
+        let ground = |a: &crate::Arena| {
+            let mut g = Ground::open(&a.floor, &read(&a.floor.file)?)?.with(&a.id, &a.things)?;
+            g.falls = a.falls.clone();
+            Ok::<_, anyhow::Error>(Arc::new(g))
+        };
+        for from in &arenas {
+            for to in from.falls.iter().flat_map(|f| &f.to) {
+                let to = arenas.iter().find(|a| a.id == *to).context("no arena")?;
+                for behind in [false, true] {
+                    let f = catalog()?.fighters.swap_remove(0);
+                    f.open(&read)?;
+                    let below = ground(to)?;
+                    let fall = Plunge::new(f, ground(from)?, below.clone(), behind)?;
+                    let (first, last) = (&fall.ticks[0], &fall.ticks[fall.lands]);
+                    let letters = below.things.iter().filter(|t| t.kind == LETTER).count() as u32;
+                    let high = first.at.y - last.at.y;
+                    println!("{} {} {behind}: {} ticks, {high} m", from.id, to.id, fall.ticks.len());
+                    ensure!(high > if letters > 0 { 20. } else { 4. }, "only {high} m");
+                    ensure!(last.at.y - below.height(flat(last.at)) < 0.01, "in the air");
+                    let high = last.bones.iter().map(|b| b.w_axis.y).fold(f32::MIN, f32::max);
+                    ensure!(high < 0.6, "{high} m high on the floor");
+                    let most = fall.ticks.iter().map(|t| t.broken.count_ones()).max();
+                    ensure!(letters == 0 || most == Some(letters + 1), "{most:?} of {letters} letters");
+                    ensure!(fall.ticks.iter().any(|t| !t.calls.is_empty()), "silent");
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn everybody_fights() {
         let Some(root) = std::env::var_os("DOA3_ASSETS") else { return };
@@ -1020,6 +1165,24 @@ mod tests {
             bad.push(format!("{who}: {on} of {} stomps", stomps.len()));
         }
         assert!(g[0].win(Vec3::ZERO, Vec3::Z) > 60);
+        // the entrance moves, and somebody says something
+        let (ticks, mut words, mut moved) = (g[0].enter(Vec3::ZERO, Vec3::Z), 0, 0.);
+        let first = g[0].matrices();
+        for _ in 0..ticks {
+            g[0].step(pad(0), &lying, Vec3::X, versus::Phase::Intro);
+            words += g[0].calls().iter().filter(|c| c.0.starts_with("line_")).count();
+            // (both ways, somebody is before the camera)
+            for (eye, target, fov) in [0, 1].map(|seat| g[0].shot(seat).expect("no camera")) {
+                let head = g[0].view().head.expect("no head") - eye;
+                assert!(head.angle_between(target - eye) < fov && head.length() < 6., "{who} is not in the picture");
+            }
+            moved = first.iter().zip(g[0].matrices()).map(|(a, b)| a.w_axis.distance(b.w_axis)).fold(moved, f32::max);
+        }
+        println!("{who}: enters in {ticks} ticks with {words} lines, moves by {moved:.1}");
+        // (and the last one nothing to say)
+        if moved < 0.1 || (words == 0 && who != "Genra") {
+            bad.push(format!("{who} enters with {words} lines, moves by {moved}"));
+        }
         // ahead twice and held: the dash becomes the run, without the stance between, and ends at the other
         for apart in [6., 2.4] {
             place(&mut g, apart);
@@ -1031,7 +1194,9 @@ mod tests {
                     was.push(g[0].me().action);
                 }
             }
-            if !was.windows(3).any(|w| w == [common::DASH[0], common::RUN, common::STOP]) {
+            // (the last one has no motion to stop with)
+            let stop = if f.can(common::STOP) { common::STOP } else { common::STANCE };
+            if !was.windows(3).any(|w| w == [common::DASH[0], common::RUN, stop]) {
                 bad.push(format!("{who}: runs from {apart} as {was:?}"));
             }
         }

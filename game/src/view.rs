@@ -240,7 +240,7 @@ pub struct Part {
     /// Which of `Model::things` it is of.
     pub thing: Option<usize>,
     /// Which set of pieces it is of.
-    set: Option<usize>,
+    pub set: Option<usize>,
     /// It lies over another part, with that one's light: the colors without it.
     pub over: Vec<[f32; 3]>,
     /// How far it stands out: cloth has its two sides in the same place, each seen from its own alone on the disc.
@@ -540,7 +540,7 @@ pub struct Model {
     pub things: Vec<Thing>,
     /// The nodes that are no more with a thing of the arena, and its number; which of the things are no more.
     breaks: Vec<(usize, usize)>,
-    broken: u64,
+    pub broken: u64,
     /// Of the pieces of what breaks: the nodes of each set; and of the sets in the picture their age in ticks, and how
     /// far from their place they are.
     sets: Vec<Vec<usize>>,
@@ -1028,7 +1028,7 @@ impl Model {
         let mut clear = vec![];
         let palettes = self.palettes(globals);
         for p in &mut self.parts {
-            let away = p.set.is_some_and(|k| self.flying.get(k).is_none_or(Option::is_none));
+            let away = p.set.is_some_and(|k| self.flying.get(k).is_none_or(Option::is_none)); // (`self.parts` is lent)
             if away || !p.shows(globals, &self.faint, seen) {
                 continue;
             }
@@ -1116,6 +1116,15 @@ impl Model {
     }
     /// The pieces of what was hit, `blows` ticks ago each.
     fn pieces(&mut self, s: &mut Scene, things: &[Post], blows: &[(usize, u32)]) -> Result<Vec<u32>> {
+        self.strew(things, blows);
+        if self.flying.iter().all(Option::is_none) {
+            return Ok(vec![]);
+        }
+        let globals = self.around(s.tick, s.eye.into(), s.target.into());
+        self.move_parts(&globals, s, &Sight::of(s, false), &Seen::default())
+    }
+    /// The same, for `around`.
+    pub fn strew(&mut self, things: &[Post], blows: &[(usize, u32)]) {
         self.flying = vec![None; self.sets.len()];
         for &(k, age) in blows {
             if let Some((set, by)) = things.get(k).and_then(|t| t.pieces)
@@ -1124,11 +1133,10 @@ impl Model {
                 *to = Some((age, Vec3::new(by.x, 0., by.y)));
             }
         }
-        if self.flying.iter().all(Option::is_none) {
-            return Ok(vec![]);
-        }
-        let globals = self.around(s.tick, s.eye.into(), s.target.into());
-        self.move_parts(&globals, s, &Sight::of(s, false), &Seen::default())
+    }
+    /// Whether these are pieces of something that is whole.
+    pub fn away(&self, p: &Part) -> bool {
+        p.set.is_some_and(|k| self.flying.get(k).is_none_or(Option::is_none))
     }
     /// Where an arena's nodes are, seen from `eye`; and how much of each is seen.
     pub fn around(&mut self, tick: u32, eye: Vec3, target: Vec3) -> Vec<Mat4> {

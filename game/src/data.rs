@@ -473,6 +473,16 @@ impl Fighter {
     pub fn poses(&self) -> Vec<u16> {
         self.wins.iter().filter(|s| s.foe.is_none()).map(|s| self.action(s.act).0).collect()
     }
+    /// The attacks that go on after attack `n`.
+    pub fn strings(&self, n: u16) -> Vec<u16> {
+        let sets = (26..33).filter_map(|s| self.sets.get(s)).flatten().filter(|c| crate::commands::plain(c, n));
+        sets.filter_map(|c| crate::commands::action(c)).filter(|&n| self.can(n)).collect()
+    }
+    /// How many attacks can go on after attack `n`, one after the other; it looks no farther than `most`.
+    pub fn depth(&self, n: u16, most: usize) -> usize {
+        let Some(most) = most.checked_sub(1) else { return 0 };
+        self.strings(n).into_iter().map(|n| 1 + self.depth(n, most)).max().unwrap_or(0)
+    }
     /// The first action of state `s` that command set `set` can start.
     pub fn first(&self, set: usize, s: u8) -> Option<u16> {
         let acts = self.sets.get(set)?.iter().filter_map(|c| crate::commands::action(c));
