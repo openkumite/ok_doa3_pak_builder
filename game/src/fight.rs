@@ -423,6 +423,17 @@ impl Mood {
     }
 }
 
+impl Player {
+    /// The next tick of the face.
+    fn grimace(&mut self, all: &[Fighter], ticks: u32) {
+        // (a hit's face goes when they are free again)
+        if self.mood.track.is_none() && self.doing == Free && self.mood.now != REST {
+            self.mood.start(self.fighter, 0);
+        }
+        self.mood.act(all, ticks.wrapping_add(self.pick as u32));
+    }
+}
+
 /// Bones above `pos` with left and right changed: those of the other side, as a mirror across `face` shows them.
 pub fn mirrored(b: &Bones, pos: Vec2, face: Vec2) -> Bones {
     const OTHER: [usize; 17] = [0, 1, 2, 9, 10, 11, 12, 13, 14, 3, 4, 5, 6, 7, 8, 16, 15];
@@ -2950,11 +2961,7 @@ impl Fight {
             p.leaned &= p.doing != Free;
             p.look(all, heads[p.foe]);
             if !slow {
-                // (a hit's face goes when they are free again)
-                if p.mood.track.is_none() && p.doing == Free && p.mood.now != REST {
-                    p.mood.start(p.fighter, 0);
-                }
-                p.mood.act(all, self.ticks + p.pick as u32);
+                p.grimace(all, self.ticks);
             }
         }
         self.film(all);

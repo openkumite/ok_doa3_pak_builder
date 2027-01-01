@@ -269,6 +269,10 @@ impl Guest {
     pub fn puffs(&self) -> &[Puff] {
         &self.fight.puffs
     }
+    /// The face, for `Model::express`.
+    pub fn mood(&self) -> &Shapes {
+        &self.me().mood.now
+    }
     pub fn floor(&self) -> f32 {
         self.me().floor
     }
@@ -518,9 +522,11 @@ impl Guest {
         self.look(other.head.unwrap_or(other.position + Vec3::Y * 1.6));
         self.hear();
     }
+    /// Where they look, and what the face does.
     fn look(&mut self, at: Vec3) {
         let data = self.data.clone();
         self.fight.players[0].look(&data.all, at + Vec3::Y * 0.1);
+        self.fight.players[0].grimace(&data.all, self.fight.ticks);
     }
     /// The other is in the hands from now on.
     fn catch(&mut self, health: i32) {
@@ -1000,6 +1006,29 @@ mod tests {
         Ok(())
     }
 
+    /// Who says something before the fight moves the lips.
+    #[test]
+    fn who_speaks_moves_the_lips() -> Result<()> {
+        let Some(root) = std::env::var_os("DOA3_ASSETS").map(PathBuf::from) else { return Ok(()) };
+        let read = |file: &str| Ok(std::fs::read(root.join(file))?);
+        let mut spoke = 0;
+        for id in 0..crate::Catalog::parse(&read("manifest.json")?)?.fighters.len() {
+            let mut g = Guest::load(crate::Catalog::parse(&read("manifest.json")?)?, id, &read)?;
+            let mut other = g.view();
+            other.position = Vec3::X * 3.;
+            let (long, mut said, mut wide) = (g.enter(Vec3::ZERO, Vec3::X), false, 0f32);
+            for _ in 0..long {
+                g.step(Pad::default(), &other, Vec3::X, versus::Phase::Intro);
+                said |= g.calls().iter().any(|c| c.0.starts_with("line_"));
+                wide = wide.max(1. - g.mood()[1][0]);
+            }
+            ensure!(!said || wide > 0.5, "{} speaks with the mouth shut: {wide}", g.fighter().name);
+            println!("{} {said} {wide}", g.fighter().name);
+            spoke += usize::from(said);
+        }
+        ensure!(spoke > 10, "only {spoke} speak");
+        Ok(())
+    }
     #[test]
     fn everybody_fights() {
         let Some(root) = std::env::var_os("DOA3_ASSETS") else { return };
