@@ -12,7 +12,7 @@ use crate::{
     seen::{self, Bounds, Seen},
 };
 use anyhow::{Context, Result, anyhow, ensure};
-use glam::{Mat3, Mat4, Vec2, Vec3, Vec3Swizzles, Vec4};
+use glam::{Mat3, Mat4, Quat, Vec2, Vec3, Vec3Swizzles, Vec4};
 use kumite_assets::console::formats::gltf_model::{self as model, ModelData, Track};
 use kumite_sdk::{
     self as sdk,
@@ -91,6 +91,69 @@ pub(crate) fn pictures(data: &mut Catalog) -> Result<()> {
 
 /// The size of a made face: twice a cell of the character select.
 pub const FACE: [usize; 2] = [120, 96];
+/// The limbs: the bone each turns about, and those that turn with it.
+const LIMBS: [[usize; 3]; 4] = [[8, 4, 5], [14, 10, 11], [6, 7, 3], [12, 13, 9]];
+
+/// The outermost points of a fighter's body, without clothes that hang off it, each in its bone's space.
+pub fn outline(m: &ModelData, joints: &[(usize, Mat4)], bones: &[usize]) -> Vec<(usize, Vec3)> {
+    let rest = model::rest_globals(&m.nodes);
+    let mut all = vec![vec![]; bones.len()];
+    for v in &m.vertices {
+        let Some(k) = (0..4).find(|&k| v.weights[k] > 0.6) else { continue };
+        let Some(&(node, bind)) = joints.get(v.joints[k] as usize) else { continue };
+        let Some(b) = bones.iter().position(|&n| n == node) else { continue };
+        let at = bind.transform_point3(v.pos.into());
+        // (to where the next bone of a limb begins)
+        let next = LIMBS.iter().flat_map(|l| l.windows(2)).find(|w| w[0] == b).map(|w| rest[bones[w[1]]].w_axis);
+        let to = next.map_or(Vec3::ZERO, |n| bind.transform_point3(n.truncate()));
+        let along = (at.dot(to) / to.length_squared().max(1e-6)).clamp(0., 1.);
+        if at.distance(to * along) < if next.is_some() { 0.13 } else { 0.26 } {
+            all[b].push(at);
+        }
+    }
+    let side = |n: usize| [-1., 0., 1.][n % 3];
+    let ways: Vec<_> = (0..27).map(|n| Vec3::new(side(n), side(n / 3), side(n / 9))).collect();
+    let mut out = vec![];
+    for (b, points) in all.iter().enumerate() {
+        let mut far: Vec<_> =
+            ways.iter().filter_map(|w| points.iter().copied().max_by(|p, q| p.dot(*w).total_cmp(&q.dot(*w)))).collect();
+        far.sort_by(|p, q| p.to_array().map(f32::to_bits).cmp(&q.to_array().map(f32::to_bits)));
+        far.dedup();
+        out.extend(far.into_iter().map(|p| (b, p)));
+    }
+    out
+}
+
+/// The bones of somebody who would be in the floor: lifted until the body lies on it, arms and legs turned out of it.
+pub fn rest_on(bones: &Bones, skin: &[(usize, Vec3)], floor: f32) -> Bones {
+    let mut out = *bones;
+    let lowest = |b: &Bones, of: &[usize]| {
+        let points = skin.iter().filter(|p| of.contains(&p.0)).map(|p| b[p.0].1 + b[p.0].0 * p.1);
+        points.min_by(|p, q| p.y.total_cmp(&q.y)).filter(|p| p.y < floor)
+    };
+    let mut lift = lowest(&out, &[0, 1, 2]).map_or(0., |p| floor - p.y);
+    for limb in &LIMBS {
+        if let Some(p) = lowest(&out, limb) {
+            // (who stands on it is lifted by it)
+            let steep = -(p - out[limb[0]].1).normalize_or_zero().y;
+            lift = lift.max((floor - p.y) * ((steep - 0.5) / 0.3).clamp(0., 1.));
+        }
+    }
+    out.iter_mut().for_each(|b| b.1.y += lift);
+    // (twice: then another point of it may be the lowest)
+    for limb in LIMBS.iter().chain(&LIMBS) {
+        let from = out[limb[0]].1;
+        let Some(off) = lowest(&out, limb).map(|p| p - from) else { continue };
+        let up = (floor - from.y).clamp(-off.length(), off.length());
+        let flat = Vec2::new(off.x, off.z).normalize_or(Vec2::Y) * (off.length_squared() - up * up).max(0.).sqrt();
+        let turn = Quat::from_rotation_arc(off.normalize_or_zero(), Vec3::new(flat.x, up, flat.y).normalize_or_zero());
+        for &b in limb {
+            out[b] = ((turn * out[b].0).normalize(), from + turn * (out[b].1 - from));
+        }
+    }
+    out
+}
+
 /// A picture of a fighter's face, from the model as it stands: the disc has only a question mark for Genra.
 pub fn face(bytes: &[u8]) -> Result<Vec<u8>> {
     let info = Info::read(bytes)?;
@@ -489,6 +552,8 @@ pub struct Model {
     /// The nodes of the 17 bones, and of all nodes the parents before their children.
     bones: Vec<usize>,
     order: Vec<usize>,
+    /// The outermost points of the body without its clothes, each in its bone's space.
+    skin: Vec<(usize, Vec3)>,
 }
 impl Drop for Model {
     fn drop(&mut self) {
@@ -602,6 +667,7 @@ impl Model {
             mood: REST,
             bones: vec![],
             order: vec![],
+            skin: vec![],
         };
         let m = &mut this.data;
         let skins: Vec<bool> = m.images.iter().map(|im| actor && skin(&im.rgba)).collect();
@@ -623,6 +689,7 @@ impl Model {
                 this.shapes = Deserialize::deserialize(faces).with_context(|| format!("{file}: its face"))?;
             }
             this.garments = Garments::new(info.garments(), joints.iter().map(|j| m.nodes[j.0].t).collect())?;
+            this.skin = outline(m, &this.skins[0], &this.bones);
             // these hang from their ring alone; the file blends the two bones for viewers that cannot move the rings
             for v in m.vertices.iter_mut().filter(|v| v.joints[2] as usize != 0) {
                 v.weights = [0., 0., 1., 0.];
@@ -1025,7 +1092,7 @@ impl Model {
         globals
     }
     fn act_between(&mut self, s: &mut Scene, bones: &Bones, floor: f32, between: [f32; 2]) -> Result<()> {
-        let bones = bones.map(|(turn, at)| Mat4::from_rotation_translation(turn, at));
+        let bones = rest_on(bones, &self.skin, floor).map(|(turn, at)| Mat4::from_rotation_translation(turn, at));
         let globals = self.stand(&bones, s.tick, floor);
         let sight = Sight { between: (between != [f32::MIN, f32::MAX]).then_some(between), ..Sight::of(s, true) };
         // (its sheen before what the arena has of glass and mist)

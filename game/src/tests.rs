@@ -472,6 +472,9 @@ fn walls_burst_in_a_fall() -> Result<()> {
                     let most = (0..290).map(|_| (f.tick(all, &Input::default()), f.broken.count_ones()).1);
                     let most: Vec<_> = most.collect();
                     ensure!(most.windows(2).all(|w| w[1] - w[0] < 2), "{most:?}");
+                    // (one crash, with the first of them)
+                    let crash = |t: &ground::Post| t.kind == ground::LETTER && !t.sounds.is_empty();
+                    ensure!(below.things.iter().filter(|t| crash(t)).count() == 1, "{to}: no crash");
                     // (and the window they came out of)
                     ensure!(f.broken.count_ones() as usize == letters + 1, "{:b} burst", f.broken);
                     ensure!(time - f.time < 130 && f.players.iter().all(|p| p.height < 1.), "still up there");
@@ -1100,6 +1103,68 @@ fn a_stance_goes_on_into_the_next() -> Result<()> {
             was = Some(now);
         }
         assert_eq!(f.players[0].action, if all[a].name == "Jann Lee" { 0x102 } else { 0 });
+    }
+    Ok(())
+}
+/// Nobody is seen in the floor, nor (but for throws and blows) in the other one.
+#[test]
+fn bodies_are_solid() -> Result<()> {
+    use kumite_assets::console::formats::gltf_model::ModelData;
+    use ok_doa3_converter::character::BONE_NAMES;
+    let Some(app) = open()? else { return Ok(()) };
+    let all = &app.data.fighters;
+    let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(std::env::var("OK_DOA3_PAK")?)?))?;
+    let mut skins = vec![];
+    for f in all {
+        let name = format!("assets/{}", f.costumes[0].trim_start_matches("assets/"));
+        let size = pak.size(&name).with_context(|| format!("no {name}"))?;
+        let bytes = pak.read_part(&name, 0, size as _)?;
+        let m = ModelData::from_glb(&bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let joints = crate::glb::Info::read(&bytes)?.skins(&bytes)?;
+        let bones: Vec<_> = BONE_NAMES.iter().filter_map(|b| m.nodes.iter().position(|n| n.name == *b)).collect();
+        skins.push(crate::view::outline(&m, &joints[0], &bones));
+    }
+    let (mut lying, mut float, mut sunk) = (0, 0, [0; 2]);
+    let mut close: std::collections::BTreeMap<String, [u32; 2]> = Default::default();
+    for seed in 0..38 {
+        let (i, j) = (seed % all.len(), (seed * 7 + 5) % all.len());
+        let mut g = Fight::new(Mode::Watch, &[i, j], Rules::default());
+        g.stand(app.data.arenas[seed % app.data.arenas.len()].ground()?);
+        for t in 0..2400 {
+            g.tick(all, &Input::default());
+            if g.phase != Phase::Play || t % 4 != 0 {
+                continue;
+            }
+            let mut both = vec![];
+            for p in &g.players {
+                let (bones, skin) = (p.seen(all), &skins[p.fighter]);
+                let low = |b: &crate::data::Bones| {
+                    skin.iter().map(|s| (b[s.0].1 + b[s.0].0 * s.1).y - p.floor).fold(f32::MAX, f32::min)
+                };
+                let rests = crate::view::rest_on(&bones, skin, p.floor);
+                assert!(rests.iter().all(|b| b.0.is_finite() && b.1.is_finite()));
+                sunk[0] += usize::from(low(&bones) < -0.03);
+                sunk[1] += usize::from(low(&rests) < -0.03);
+                if p.doing == Doing::Down {
+                    lying += 1;
+                    float += usize::from(low(&rests) > 0.05);
+                }
+                both.push(rests);
+            }
+            let d = [g.players[0].doing, g.players[1].doing];
+            let lie = d.contains(&Doing::Down);
+            let mut who = d.map(|d| format!("{d:?}"));
+            who.sort();
+            let e = close.entry(who.join("+")).or_default();
+            e[0] += 1;
+            e[1] += u32::from(crate::fight::inside(&both[0], &both[1], lie).0 > 0.08);
+        }
+    }
+    ensure!(sunk[0] > 1000 && sunk[1] < 20, "in the floor {sunk:?}");
+    ensure!(lying > 1000 && float * 20 < lying, "{float} of {lying} float");
+    for who in ["Free+Free", "Down+Free", "Attack+Free", "Attack+Blocked"] {
+        let [all, bad] = close[who];
+        ensure!(all > 100 && bad * 50 < all, "{who}: {bad} of {all} in each other");
     }
     Ok(())
 }

@@ -44,7 +44,7 @@ const FAST: f32 = -0.35;
 /// past the sign, and the camera is down there.
 const CUT: u16 = 77;
 const LAST: u16 = 166;
-const SEEN: u16 = 236;
+const SEEN: u16 = 215;
 /// They hit the sign, and tumble from then on.
 const TUMBLES: u16 = 102;
 /// Where they are at a tick of it: faster and faster, then as fast as the air lets them.
@@ -56,9 +56,8 @@ fn sunk(t: u16) -> Vec3 {
         Vec3::new(-0.35, -31.2 - 0.3 * f32::from(t - CUT), -32.6)
     }
 }
-/// How high the last of it begins; and where the next one comes from, as the one who fell is at this frame of the bounce.
+/// How high the last of it begins, and where the next one comes from as they hit the floor.
 const NEXT: f32 = 9.;
-const COMES: u16 = 25;
 const LOW_AIR: f32 = 4.5;
 /// How many ticks that takes.
 const DOWN_IN: u16 = 22;
@@ -124,8 +123,6 @@ mod common {
     pub const THING_AIR: [u16; 2] = [0x4284, 0x4283];
     pub const EDGE: [u16; 2] = [0x4246, 0x4247];
     pub const FELL: u16 = 0x4251;
-    /// The floor throws them up again after that.
-    pub const BOUNCE: u16 = 0x4252;
     /// The falls most attacks lead to, of one who stands and in the air: every fighter has their motions.
     pub const FALLS: [u16; 2] = [0x4198, 0x41d5];
     /// High, middle and low.
@@ -939,14 +936,6 @@ impl Player {
                     if self.doing == Fall && f.root(self.motion, self.frame).y > LOW {
                         // (thrown off balance: the motion itself has the fall)
                         self.doing = Hit;
-                    } else if let Some(r) = f.reaction(common::BOUNCE)
-                        && self.doing == Fall
-                        && f.reaction(common::FELL).is_some_and(|r| r.0 == self.motion)
-                        && f.has(r.0)
-                    {
-                        self.react(all, Hit, r, None);
-                        // (nobody hits them in it)
-                        self.juggled = 6;
                     } else if self.doing == Fall {
                         self.turn_into(all, Down, common::LIE);
                     } else {
@@ -1856,9 +1845,6 @@ impl Fight {
             };
             if now && self.broken >> k & 1 == 0 {
                 self.smash(k);
-                if t.kind == LETTER {
-                    self.cues.push(Cue::Common(CRASH));
-                }
             }
             // (one blast after the other, all over it)
             let age = self.blows.iter().find(|b| b.0 == k && t.kind == LETTER).map_or(99, |b| b.1);
@@ -1871,11 +1857,10 @@ impl Fight {
         true
     }
 
-    /// Who fell lies there until the others have come down too: those leap as the floor throws them up.
+    /// Who fell lies there until the others have come down too: those leap as they hit the floor.
     fn lies(&mut self, all: &[Fighter]) {
         let Some(i) = self.fell else { return };
-        let p = &self.players[i];
-        let down = p.doing == Down || (p.doing == Hit && p.frame >= COMES);
+        let down = self.players[i].doing == Down;
         let mut waits = !down;
         for (k, p) in self.players.iter_mut().enumerate().filter(|p| p.0 != i && p.1.hp > 0 && !p.1.gone) {
             if p.height > AWAIT / 2. && down {
@@ -1952,6 +1937,20 @@ impl Fight {
             for (k, i) in [i, j].into_iter().enumerate() {
                 (self.players[i].pos, self.players[i].out) = (self.players[i].pos + by[k], out[k]);
             }
+        }
+        for (i, j) in (0..n).flat_map(|i| (i + 1..n).map(move |j| (i, j))) {
+            let (a, b) = (&self.players[i], &self.players[j]);
+            let lie = [a, b].map(|p| p.doing == Down);
+            let (off, on) =
+                (|p: &Player| tied(p) || p.gone || p.doing == Grab, |p: &Player| matches!(p.doing, Attack | Stomp));
+            // (who strikes one on the floor is to reach them)
+            if off(a) || off(b) || own[i].distance(own[j]) > TOUCH || (on(a) && lie[1]) || (on(b) && lie[0]) {
+                continue;
+            }
+            let (deep, way) = inside(&a.bones(all), &b.bones(all), lie[0] || lie[1]);
+            let by = way.normalize_or((own[j] - own[i]).normalize_or(self.line)) * (deep - 0.02).clamp(0., 0.06) * 0.5;
+            self.players[i].pos -= by;
+            self.players[j].pos += by;
         }
         for (i, j) in (0..n).flat_map(|i| (i + 1..n).map(move |j| (i, j))) {
             let (a, b) = (&self.players[i], &self.players[j]);
@@ -2547,6 +2546,8 @@ impl Fight {
                 p.face = face;
                 if let Some(r) = all[p.fighter].reaction(list).filter(|r| all[p.fighter].has(r.0)) {
                     p.react(all, Fall, r, None);
+                    // (the blow was heard up there)
+                    p.heard = 0;
                     if sign.is_none() {
                         // (so that the last of their turns brings them down flat)
                         p.frame = all[p.fighter].length(r.0).saturating_sub(DOWN_IN);
@@ -2558,6 +2559,10 @@ impl Fight {
                 Self::comes(all, p);
                 // (out of sight until then)
                 (p.height, p.rise, p.pull) = (AWAIT, 0., HANGS);
+                if sign.is_some() {
+                    // (nobody saw them leap after the one in the window: they are heard)
+                    (p.frame, p.heard) = (8, 8);
+                }
             }
             if k == i && sign.is_some() {
                 (p.rise, p.pull) = (0., HANGS);
@@ -3391,6 +3396,27 @@ fn meet(a: &[Shape], b: &[Shape]) -> bool {
             p.distance_squared(q) + gap * gap < (r + s) * (r + s)
         })
     })
+}
+
+/// How deep two bodies are in each other, as they are seen, and the way from the first one out of it; `legs`: these too.
+pub fn inside(a: &Bones, b: &Bones, legs: bool) -> (f32, Vec2) {
+    const PARTS: [(usize, usize, f32); 6] =
+        [(0, 1, 0.11), (2, 0, 0.12), (6, 7, 0.07), (7, 3, 0.05), (12, 13, 0.07), (13, 9, 0.05)];
+    let parts = &PARTS[..if legs { 6 } else { 2 }];
+    let mut most = (0., Vec2::ZERO);
+    for (x, y) in parts.iter().flat_map(|x| parts.iter().map(move |y| (x, y))) {
+        let (from, to) = (b[y.0].1, b[y.1].1);
+        for k in 0..=6 {
+            let at = a[x.0].1.lerp(a[x.1].1, k as f32 / 6.);
+            let t = ((at - from).dot(to - from) / (to - from).length_squared().max(1e-6)).clamp(0., 1.);
+            let off = from.lerp(to, t) - at;
+            let deep = x.2 + y.2 - off.length();
+            if deep > most.0 {
+                most = (deep, off.xz());
+            }
+        }
+    }
+    most
 }
 
 /// What becomes of the ways of two who touch, `to`: from the first to the second. How far each is moved besides, and how
