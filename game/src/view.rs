@@ -610,16 +610,18 @@ impl Model {
             this.sets.resize(this.sets.len().max(set + 1), vec![]);
             this.sets[set].push(i);
         }
-        // points are little pictures: a spark alone looks at the eye, of the many snowflakes every fourth is enough
+        // points are little pictures: a spark alone looks at the eye, of the many snowflakes every second is enough
         for p in m.prims.iter_mut().filter(|p| info.points(p.node as usize)) {
             let (start, count) = (p.first_index as usize, p.count as usize);
             let points = m.indices.get(start..start + count).context("bad points")?.to_vec();
             p.first_index = m.indices.len() as u32;
-            for &i in points.iter().step_by(4) {
+            for (n, &i) in points.iter().step_by(2).enumerate() {
                 let (v, first) = (*m.vertices.get(i as usize).context("bad point")?, m.vertices.len() as u32);
                 for (x, y) in [(0., 0.), (1., 0.), (1., 1.), (0., 1.)] {
                     let mut v = v;
-                    (v.pos[0], v.pos[1]) = (v.pos[0] + (x - 0.5) * 0.05, v.pos[1] + (y - 0.5) * 0.05);
+                    // (the flakes do not turn: half of them lie across, so that some are seen from any side)
+                    v.pos[n % 2 * 2] += (x - 0.5) * 0.05;
+                    v.pos[1] += (y - 0.5) * 0.05;
                     v.uv = [x, 1. - y];
                     m.vertices.push(v);
                 }
@@ -950,8 +952,10 @@ impl Model {
         let eye = Vec3::from(s.eye);
         for t in &mut self.things {
             let hides = who.iter().any(|p| t.hides(eye, *p));
+            // (right before the eye even little of it veils the whole picture)
+            let near = ((t.at.distance(eye.xz()) - t.radius - 1.) / 2.).clamp(0., 1.);
             t.seen = (t.seen + if hides { -FADES } else { FADES })
-                .clamp(if t.leaves.is_empty() { HARDLY } else { THIN }, 1.);
+                .clamp(if t.leaves.is_empty() { HARDLY * near } else { THIN }, 1.);
         }
         let globals = self.around(s.tick, s.eye.into(), s.target.into());
         self.move_parts(&globals, s, &Sight::of(s, false), seen)
@@ -1021,11 +1025,24 @@ impl Model {
                 self.faint[*i] = e.alpha[(tick as f32 / 60. * e.rate) as usize % e.alpha.len()];
             }
             if let Some(tilt) = e.face {
-                let (n, turn) = (&nodes[*i], if tilt { Mat3::from_cols(right, up, back) } else { flat });
+                let n = &nodes[*i];
                 let at = e.ahead.map_or(n.t, |far| eye - back * far);
+                // (a lamp's flare looks at the eye from where it is: on the disc it is turned to one, so it leans)
+                let flare = !tilt && (self.data.nodes[*i].r * Vec3::Y).y < 0.9;
+                let (turn, r) = match (flare, tilt) {
+                    (true, _) => (
+                        {
+                            let [right, up, back] = looks(eye, at);
+                            Mat3::from_cols(right, up, back)
+                        },
+                        glam::Quat::IDENTITY,
+                    ),
+                    (_, true) => (Mat3::from_cols(right, up, back), n.r),
+                    _ => (flat, n.r),
+                };
                 globals[*i] = Mat4::from_translation(at)
                     * Mat4::from_mat3(turn)
-                    * Mat4::from_scale_rotation_translation(n.s, n.r, Vec3::ZERO);
+                    * Mat4::from_scale_rotation_translation(n.s, r, Vec3::ZERO);
             }
         }
         globals
@@ -1149,6 +1166,8 @@ pub fn cards(eye: Vec3, target: Vec3, lit: Vec3, all: &[Puff]) -> (Vec<Vertex>, 
             _ => {
                 let (half, alpha) = cloud(p.kind, age);
                 let at = p.at + Vec3::Y * (0.03 + half.y * 0.5) + axes[2] * 0.4;
+                // (right before the eye it would veil the whole picture)
+                let alpha = alpha * (eye.distance(at) / half.x - 1.).clamp(0., 1.);
                 // a running picture first, then one that only grows
                 let k = p.age.min(13);
                 let run = Vec2::new(f32::from(k / 4) * 128. + f32::from(k % 2) * 64., f32::from(k % 4 / 2) * 64.);
@@ -1267,7 +1286,7 @@ impl View {
         const { assert!(BONE_NAMES.len() == NBONES) };
         let mut s = Scene::new([0., 1.45, 4.], [0., 1., 0.], 0.62);
         s.clip = [0.08, 30000.];
-        s.background = Some([14, 16, 26]);
+        s.background = Some([0; 3]);
         s.ambient = [0.62, 0.61, 0.64];
         let dir = [0.36, 0.84, 0.4];
         s.lights[0] = Light { toward: dir, color: [0.56, 0.52, 0.47] };
@@ -1319,7 +1338,6 @@ impl View {
             const FAR: f32 = 6.;
             /// How much of the world the picture is high.
             const HIGH: f32 = 0.74;
-            s.background = Some([0; 3]);
             (s.eye, s.target) = ([0., 0., FAR], [0.; 3]);
             s.fov = 2. * (HIGH / 2. / FAR * (1.333 / aspect).max(1.)).atan();
             // (the third and the fourth take the boxes of the first two)
