@@ -30,6 +30,9 @@ const APART: [f32; 2] = [0.0003, 0.005];
 const TOUCH: f32 = 1.6;
 /// The kind of a launch (`Common::gravities`) that jumps fall like.
 const PLAIN: [f32; 4] = [0.006, 0.006, 1., 0.];
+/// Who hangs in the air, and how high they wait there to leap down.
+const HANGS: [f32; 4] = [0., 0., 1., 0.];
+const AWAIT: f32 = 200.;
 /// A jump (0x32F9E0): the frame it leaves the floor, its ticks in the air, and how far ahead, up and back go.
 const OFF: u16 = 8;
 const AIR: f32 = 28.;
@@ -41,7 +44,7 @@ const FAST: f32 = -0.35;
 /// past the sign, and the camera is down there.
 const CUT: u16 = 77;
 const LAST: u16 = 166;
-const SEEN: u16 = 195;
+const SEEN: u16 = 236;
 /// They hit the sign, and tumble from then on.
 const TUMBLES: u16 = 102;
 /// Where they are at a tick of it: faster and faster, then as fast as the air lets them.
@@ -53,8 +56,9 @@ fn sunk(t: u16) -> Vec3 {
         Vec3::new(-0.35, -31.2 - 0.3 * f32::from(t - CUT), -32.6)
     }
 }
-/// How high the last of it begins, and how much higher the next one is then.
+/// How high the last of it begins; and where the next one comes from, as the one who fell is at this frame of the bounce.
 const NEXT: f32 = 9.;
+const COMES: u16 = 25;
 const LOW_AIR: f32 = 4.5;
 /// How many ticks that takes.
 const DOWN_IN: u16 = 22;
@@ -120,6 +124,8 @@ mod common {
     pub const THING_AIR: [u16; 2] = [0x4284, 0x4283];
     pub const EDGE: [u16; 2] = [0x4246, 0x4247];
     pub const FELL: u16 = 0x4251;
+    /// The floor throws them up again after that.
+    pub const BOUNCE: u16 = 0x4252;
     /// The falls most attacks lead to, of one who stands and in the air: every fighter has their motions.
     pub const FALLS: [u16; 2] = [0x4198, 0x41d5];
     /// High, middle and low.
@@ -933,6 +939,14 @@ impl Player {
                     if self.doing == Fall && f.root(self.motion, self.frame).y > LOW {
                         // (thrown off balance: the motion itself has the fall)
                         self.doing = Hit;
+                    } else if let Some(r) = f.reaction(common::BOUNCE)
+                        && self.doing == Fall
+                        && f.reaction(common::FELL).is_some_and(|r| r.0 == self.motion)
+                        && f.has(r.0)
+                    {
+                        self.react(all, Hit, r, None);
+                        // (nobody hits them in it)
+                        self.juggled = 6;
                     } else if self.doing == Fall {
                         self.turn_into(all, Down, common::LIE);
                     } else {
@@ -1167,6 +1181,8 @@ pub struct Fight {
     pub blows: Vec<(usize, u32)>,
     /// The ticks somebody has been falling down the tower.
     sunk: Option<u16>,
+    /// Who fell, until the others are down there too.
+    fell: Option<usize>,
     /// How long the camera shakes yet.
     pub shake: u8,
     /// Where the one who falls went over, and the way back from there.
@@ -1278,6 +1294,7 @@ impl Fight {
             broken: 0,
             blows: vec![],
             sunk: None,
+            fell: None,
             shake: 0,
             edge: (Vec2::ZERO, Vec2::X),
             quiet: 0,
@@ -1825,8 +1842,8 @@ impl Fight {
             {
                 p.react(all, Fall, r, None);
             }
-            if t + 1 == LAST {
-                p.height = LOW_AIR + if falls { 0. } else { NEXT };
+            if falls && t + 1 == LAST {
+                p.height = LOW_AIR;
                 (p.rise, p.pull) = (-0.3, PLAIN);
             }
         }
@@ -1852,6 +1869,27 @@ impl Fight {
             }
         }
         true
+    }
+
+    /// Who fell lies there until the others have come down too: those leap as the floor throws them up.
+    fn lies(&mut self, all: &[Fighter]) {
+        let Some(i) = self.fell else { return };
+        let p = &self.players[i];
+        let down = p.doing == Down || (p.doing == Hit && p.frame >= COMES);
+        let mut waits = !down;
+        for (k, p) in self.players.iter_mut().enumerate().filter(|p| p.0 != i && p.1.hp > 0 && !p.1.gone) {
+            if p.height > AWAIT / 2. && down {
+                Self::comes(all, p);
+            }
+            waits |= k != i && (p.airborne() || p.doing == Land);
+        }
+        if waits { self.players[i].lie = 0 } else { self.fell = None }
+    }
+    /// They leap down, in the air already and their cry done.
+    fn comes(all: &[Fighter], p: &mut Player) {
+        p.act(all, Jump, common::LEAP);
+        (p.frame, p.heard, p.was) = (63, 63, None);
+        (p.height, p.rise, p.drift, p.pull) = (NEXT, -0.15, Vec2::ZERO, PLAIN);
     }
 
     /// Player j goes after the one who fell: ends what they do, runs to the edge and leaps.
@@ -2481,8 +2519,7 @@ impl Fight {
         let sign = g.things.iter().find(|t| t.kind == LETTER);
         // (the camera comes down looking along the street)
         let line = if sign.is_some() { Vec2::NEG_Y } else { g.line };
-        // (round the one who fell)
-        // (on the street beside them, as the camera looks along it)
+        // (round the one who fell; on the street beside them, as the camera looks along it)
         let first = if sign.is_some() { [1., 0., -1.] } else { [0., 0.9, -0.9] };
         let (after, mut ways) = (self.after(i), first.into_iter());
         let mut order: Vec<_> = (0..self.players.len()).collect();
@@ -2494,10 +2531,10 @@ impl Fight {
                 continue;
             }
             let way = if k == i { -line } else { Vec2::from_angle(ways.next().unwrap_or(0.)).rotate(line) };
-            let (along, mut height) = if k == i { (0., LOW_AIR) } else { (1.9, 9.) };
+            let along = if k == i { 0. } else { 1.9 };
             p.pos = g.keep(g.start, g.start + way * along, 0).0;
             (p.stood, p.floor) = (p.pos, g.height(p.pos));
-            (p.rise, p.drift, p.pull) = (-0.15, Vec2::ZERO, PLAIN);
+            (p.was, p.height, p.rise, p.drift, p.pull) = (None, LOW_AIR, -0.15, Vec2::ZERO, PLAIN);
             p.face = if k == i { p.face } else { -way };
             if k == i {
                 // (past the sign they still go over as they went through the window)
@@ -2518,17 +2555,13 @@ impl Fight {
                 // (nobody is beaten by a fall)
                 p.hp = p.hp.saturating_sub(damage).max(1);
             } else {
-                // (in the air, their cry done)
-                p.act(all, Jump, common::LEAP);
-                p.frame = 63;
-                p.heard = 63;
+                Self::comes(all, p);
+                // (out of sight until then)
+                (p.height, p.rise, p.pull) = (AWAIT, 0., HANGS);
             }
-            if sign.is_some() {
-                // (the others out of sight)
-                height = 200.;
-                (p.rise, p.pull) = (0., [0., 0., 1., 0.]);
+            if k == i && sign.is_some() {
+                (p.rise, p.pull) = (0., HANGS);
             }
-            (p.was, p.height) = (None, height);
         }
         self.line = line;
         self.leaving = None;
@@ -2541,7 +2574,7 @@ impl Fight {
         let again = g.falls.as_ref().is_some_and(|f| self.ground.as_ref().is_some_and(|g| f.to.contains(&g.id)));
         let now = if sign.is_some() { PANE } else { DEBRIS };
         let comes: Vec<_> = (0..g.things.len()).filter(|&k| g.things[k].kind == now && !again).collect();
-        self.sunk = sign.map(|_| 0);
+        (self.sunk, self.fell) = (sign.map(|_| 0), Some(i));
         self.ground = Some(g);
         comes.into_iter().for_each(|k| self.smash(k));
         // (the first one is there at once)
@@ -3131,6 +3164,7 @@ impl Fight {
             self.go_on(all, i, ways[i], between[i].length(), danger, playing);
         }
         self.helps(all);
+        self.lies(all);
         // (the clock stands still)
         if playing && self.sinks(all) {
             return Event::None;

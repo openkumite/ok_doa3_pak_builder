@@ -469,15 +469,24 @@ fn walls_burst_in_a_fall() -> Result<()> {
                 // (past the sign, letter by letter, to the street)
                 if letters > 0 {
                     let time = f.time;
-                    let most = (0..230).map(|_| (f.tick(all, &Input::default()), f.broken.count_ones()).1);
+                    let most = (0..290).map(|_| (f.tick(all, &Input::default()), f.broken.count_ones()).1);
                     let most: Vec<_> = most.collect();
                     ensure!(most.windows(2).all(|w| w[1] - w[0] < 2), "{most:?}");
                     // (and the window they came out of)
                     ensure!(f.broken.count_ones() as usize == letters + 1, "{:b} burst", f.broken);
-                    ensure!(time - f.time < 100 && f.players.iter().all(|p| p.height < 1.), "still up there");
+                    ensure!(time - f.time < 130 && f.players.iter().all(|p| p.height < 1.), "still up there");
                     came += letters;
                     continue;
                 }
+                // (they lie there until the other one has come down and stands)
+                let mut g = f.clone();
+                let mut both = (0..240).map(|_| {
+                    g.tick(all, &Input::default());
+                    [&g.players[0], &g.players[1]].map(|p| p.doing)
+                });
+                let stands = both.find(|d| !matches!(d[1], Doing::Jump | Doing::JumpAttack | Doing::Land));
+                let lies = stands.context("nobody comes after them")?[0];
+                ensure!(lies == Doing::Down, "{to}: {lies:?} as the other one stands");
                 let again = below.falls.as_ref().is_some_and(|f| f.to.contains(&arena.id));
                 let debris = below.things.iter().filter(|t| t.kind == ground::DEBRIS && !again).count();
                 ensure!(f.blows.len() == debris && f.broken == 0, "{to}: {:?}", f.blows);
@@ -671,7 +680,7 @@ fn everybody_fights() -> Result<()> {
                 *words.entry(w).or_insert(0) += 1;
             }
             for p in &f.players {
-                assert!((-90. ..9.1).contains(&p.height), "{id} {}", p.height);
+                assert!((-90. ..200.1).contains(&p.height), "{id} {}", p.height);
                 let bones = p.seen(all);
                 assert!(bones.iter().all(|b| b.1.is_finite() && b.0.is_finite()));
                 *seen.entry(p.doing).or_default() += 1;
