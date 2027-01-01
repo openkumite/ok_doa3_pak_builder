@@ -86,6 +86,12 @@ const DASHED: u16 = 11;
 const CLOSE: f32 = 1.;
 /// How far away an attack reaches one who lies.
 const STAMP: f32 = 1.4;
+/// The computer by its skill. Of 100: how often it holds an attack it sees, goes on with a string that hit, and strikes
+/// who cannot help it; and in how many ticks it sees either.
+const HOLDS: [usize; 3] = [8, 25, 40];
+const STRINGS: [usize; 3] = [55, 85, 100];
+const TAKES: [usize; 3] = [35, 75, 95];
+const SEES: [u8; 3] = [20, 8, 3];
 
 /// Actions every fighter has under the same number.
 mod common {
@@ -344,6 +350,8 @@ pub struct Player {
     mirrored: bool,
     /// They stood with the other foot ahead when it began.
     other: bool,
+    /// The computer has made up its mind whether this attack goes on.
+    strung: bool,
     /// Where the last blow met them.
     met: Vec2,
     /// Whose file the motion is from, when it is not their own: who throws has the victim's motions too.
@@ -479,6 +487,7 @@ impl Player {
             leaned: false,
             mirrored: false,
             other: false,
+            strung: false,
             met: pos,
             lent: None,
         }
@@ -835,6 +844,30 @@ impl Player {
     }
 
     /// The action a command asks for now.
+    /// Their string can go on now.
+    fn opens(&self, f: &Fighter) -> bool {
+        let ways = f.script(self.motion).into_iter().flat_map(|s| &s.2);
+        let mut ways = ways.filter(|o| op::OPEN.contains(&o[1]) || o[1] == op::SHUT);
+        ways.clone().next().map_or(self.frame >= f.opens(self.action), |_| {
+            ways.rfind(|o| o[0] <= self.frame).is_some_and(|o| o[1] != op::SHUT)
+        })
+    }
+    /// A hit of their attack is on or still to come.
+    fn swings(&self, all: &[Fighter]) -> bool {
+        let f = self.from(all);
+        let [start, active, ..] = f.frames(self.action);
+        let end = f.script(self.motion).and_then(|s| s.0.last()).map_or(start + active, |h| h[1]);
+        matches!(self.doing, Attack | JumpAttack) && self.frame <= end
+    }
+    /// Nothing stops a blow now: stunned, in the air, or done with an attack that is not over.
+    fn bare(&self, all: &[Fighter]) -> bool {
+        match self.doing {
+            Hit => self.stun.is_some(),
+            Fall | Land => true,
+            Attack | JumpAttack => !self.swings(all),
+            _ => false,
+        }
+    }
     fn choose(&self, f: &Fighter, now: &Now, opens: bool) -> Option<u16> {
         let look = |sets: &[usize], within: i16| {
             let (ago, buttons) = self.ring.press(within.min(self.since - 1))?;
@@ -866,14 +899,7 @@ impl Player {
         let hold = |n: &u16| f.action(*n).2 == state::HOLD;
         match self.doing {
             Free | Step | Land => look(&[], 10),
-            Attack => {
-                let ways = f.script(self.motion).into_iter().flat_map(|s| &s.2);
-                let mut ways = ways.filter(|o| op::OPEN.contains(&o[1]) || o[1] == op::SHUT);
-                let open = ways.clone().next().map_or(self.frame >= f.opens(self.action), |_| {
-                    ways.rfind(|o| o[0] <= self.frame).is_some_and(|o| o[1] != op::SHUT)
-                });
-                open.then(|| look(&[], self.frame as i16)).flatten()
-            }
+            Attack => self.opens(f).then(|| look(&[], self.frame as i16)).flatten(),
             Jump => {
                 let k = common::JUMP.iter().position(|&a| a == self.action)?;
                 look(&[[9, 8, 10][k]], 10)
@@ -904,6 +930,7 @@ impl Player {
         self.heard = i32::from(at) - 1;
         self.since = 0;
         self.stun = None;
+        self.strung = false;
     }
 
     /// One tick of the motion and of what follows it.
@@ -1204,6 +1231,8 @@ pub struct Fight {
     pub seed: u32,
     cpu: [u16; 4],
     think: [u8; 4],
+    /// It saw an attack or a chance a tick ago.
+    saw: [bool; 4],
     /// Ticks until a side can change places again, and its buttons of the last tick.
     wait: [u16; 2],
     pressed: [u16; 2],
@@ -1313,6 +1342,7 @@ impl Fight {
             seed: 9029,
             cpu: [0; 4],
             think: [0; 4],
+            saw: [false; 4],
             wait: [0; 2],
             pressed: [0; 2],
             words: None,
@@ -1425,105 +1455,111 @@ impl Fight {
 
     /// The computer's pad; its commands start directly, from the same lists.
     fn ai(&mut self, all: &[Fighter], i: usize) -> u16 {
-        let a = &self.players[i];
+        let skill = usize::from(self.rules.skill.min(2));
+        let (a, b) = (&self.players[i], &self.players[self.players[i].foe]);
         let f = &all[a.fighter];
         // a string goes on, or not
-        if a.doing == Attack && a.struck != 0 && a.frame == f.opens(a.action) {
-            let next: Vec<u16> = (26..33)
-                .filter_map(|s| f.sets.get(s))
-                .flatten()
-                .filter(|c| commands::plain(c, a.action))
-                .filter_map(|c| commands::action(c))
-                .filter(|&n| f.can(n))
-                .collect();
-            if self.random(10) < 7
-                && let Some(&n) = next.get(self.random(next.len()))
-            {
-                self.players[i].start(all, n);
-                self.ready(i);
+        if a.doing == Attack {
+            if a.struck != 0 && !a.strung && a.opens(f) {
+                let (next, often) = (f.strings(a.action), STRINGS[skill] / if b.doing == Blocked { 2 } else { 1 });
+                self.players[i].strung = true;
+                if self.random(100) < often
+                    && let Some(n) = self.pick(&next, |n| f.depth(n, 4))
+                {
+                    self.players[i].start(all, n);
+                    self.ready(i);
+                }
             }
             return 0;
         }
+        let gap = a.pos.distance(b.pos);
+        let stunned = a.wakes(all);
+        let free = a.doing == Free || stunned;
+        // (nobody sees an attack before its first ticks are over)
+        let attacked = gap < 2.2 && b.frame > 8 && b.swings(all);
+        let bare = b.hp > 0 && b.bare(all);
+        let sees = free && (attacked || bare);
+        if sees && !self.saw[i] {
+            self.think[i] = self.think[i].min(SEES[skill]);
+        }
+        self.saw[i] = sees;
         if self.think[i] > 0 {
             self.think[i] -= 1;
             return self.cpu[i];
         }
         let r = self.random(100);
-        self.think[i] = [22, 8, 2][usize::from(self.rules.skill.min(2))] + (r % 13) as u8;
+        self.think[i] = [22, 8, 2][skill] + (r % 13) as u8;
         let (a, b) = (&self.players[i], &self.players[self.players[i].foe]);
-        let gap = a.pos.distance(b.pos);
         let right = ((b.pos - a.pos).dot(self.line) > 0.) != self.turned[i];
         let (toward, away) = if right { (button::RIGHT, button::LEFT) } else { (button::LEFT, button::RIGHT) };
-        // (nobody sees an attack before its first ticks are over)
-        let attacked = gap < 2.2 && b.frame > 8 && matches!(b.doing, Attack | JumpAttack);
+        let coming = all[b.fighter].attack(b.action);
+        let holds = attacked && r < HOLDS[skill];
+        // (now and then they take a low one for a high one, or the other way round)
+        let low = coming.is_some_and(|t| t.level == 3) != r.is_multiple_of(5);
         self.cpu[i] = match r {
-            0..=49 if attacked => 4 | if r.is_multiple_of(3) { button::DOWN } else { 0 },
+            _ if holds => 0,
+            _ if attacked && r < HOLDS[skill] + 45 => 4 | if low { button::DOWN } else { 0 },
+            _ if bare && gap > 1.5 => toward,
             0..=54 if gap > 1.5 => toward,
             55..=58 if gap > 1.5 => toward | button::UP,
             59..=62 => away,
             63..=65 => button::DOWN,
             _ => 0,
         };
-        let stunned = a.wakes(all);
-        if (a.doing != Free && !stunned) || b.doing == Win || b.hp == 0 {
+        if !free || b.doing == Win || b.hp == 0 {
             return self.cpu[i];
         }
-        if attacked && (50..62).contains(&r) {
+        let of = |sets: std::ops::Range<usize>, s: u8| -> Vec<u16> {
+            let all = sets.filter_map(|s| f.sets.get(s)).flatten().filter_map(|c| commands::action(c));
+            all.filter(|&n| f.action(n).2 == s && f.can(n)).collect()
+        };
+        let strikes = || -> Vec<u16> {
+            let own = [20, 21, 23, 24].into_iter().filter_map(|s| f.sets.get(s)).flatten();
+            let own = own.filter(|c| commands::plain(c, NONE)).filter_map(|c| commands::action(c));
+            let own = own.filter(|&n| f.can(n) && state::strikes(f.action(n).2));
+            own.chain(common::PUNCH..common::PUNCH + 3).chain(common::KICK..common::KICK + 3).collect()
+        };
+        let n = if holds {
             // a hold, for the attack that comes
-            let kind = all[b.fighter].attack(b.action).map_or(-1, |t| t.hold);
-            let holds = f.sets.get(19).into_iter().flatten().filter_map(|c| commands::action(c));
-            let caught = holds
-                .filter(|&n| f.action(n).2 == state::HOLD && f.can(n) && caught(f, n, kind).is_some())
-                .collect::<Vec<_>>();
-            if let Some(&n) = caught.get(self.random(caught.len())) {
-                self.players[i].start(all, n);
-                self.ready(i);
-            }
+            let kind = coming.map_or(-1, |t| t.hold);
+            let mut list = of(19..20, state::HOLD);
+            list.retain(|&n| caught(f, n, kind).is_some());
+            self.pick(&list, |_| 0)
+        } else if stunned || attacked {
+            None
         } else if b.doing == Down {
             // the attacks on one who lies, before they are up
-            let often = [10, 25, 45][usize::from(self.rules.skill.min(2))];
-            let list: Vec<u16> = (20..27)
-                .filter_map(|s| f.sets.get(s))
-                .flatten()
-                .filter_map(|c| commands::action(c))
-                .filter(|&n| f.action(n).2 == state::STOMP && f.can(n))
-                .collect();
-            if !stunned
-                && b.lie < 40
-                && gap < STAMP
-                && r >= 100 - often
-                && let Some(&n) = list.get(self.random(list.len()))
-            {
-                self.players[i].start(all, n);
-                self.ready(i);
-            }
-        } else if !attacked && !stunned && (gap < 1.6 || (gap < 2.4 && r > 80)) && r >= 35 {
-            let sets: &[usize] = if r > 90 && gap < REACH { &[22] } else { &[20, 21, 21, 20, 23, 24] };
-            let set = sets[self.random(sets.len())];
-            let list: Vec<u16> = f
-                .sets
-                .get(set)
-                .into_iter()
-                .flatten()
-                .filter(|c| commands::plain(c, NONE))
-                .filter_map(|c| commands::action(c))
-                .filter(|&n| {
-                    let s = f.action(n).2;
-                    f.can(n) && if set == 22 { s == state::GRAB } else { state::strikes(s) }
-                })
-                .chain(match set {
-                    20 => (common::PUNCH..common::KICK).collect::<Vec<_>>(),
-                    21 => (common::KICK..common::KICK + 3).collect(),
-                    22 => f.grab().into_iter().collect(),
-                    _ => vec![],
-                })
-                .collect();
-            if let Some(&n) = list.get(self.random(list.len())) {
-                self.players[i].start(all, n);
-                self.ready(i);
-            }
+            let often = b.lie < 40 && gap < STAMP && r >= 100 - [10, 25, 45][skill];
+            if often { self.pick(&of(20..27, state::STOMP), |_| 0) } else { None }
+        } else if bare {
+            // on one in a stun what throws off the feet, on one in the air a string, else what is fast
+            let (stun, air) = (b.doing == Hit, b.doing == Fall);
+            let key = |n: u16| {
+                let a = f.attack(n).filter(|_| stun);
+                let up = a.and_then(|a| f.reaction(*a.reactions.first()?)).is_some_and(|r| r.3 != 255);
+                let more = if air { f.depth(n, 2) } else { 0 };
+                (up, a.map_or(0, |a| a.damage), more, u16::MAX - f.frames(n)[0])
+            };
+            if gap < 2. && r < TAKES[skill] { self.pick(&strikes(), key) } else { None }
+        } else if gap < REACH && r >= if b.guarding() || b.doing == Hold { 100 - TAKES[skill] / 2 } else { 91 } {
+            let mut list = of(22..23, state::GRAB);
+            list.extend(f.grab());
+            self.pick(&list, |_| 0)
+        } else if (gap < 1.6 || (gap < 2.4 && r > 80)) && r >= [45, 30, 15][skill] {
+            self.pick(&strikes(), |n| f.depth(n, 4))
+        } else {
+            None
+        };
+        if let Some(n) = n {
+            self.players[i].start(all, n);
+            self.ready(i);
         }
         self.cpu[i]
+    }
+    /// The best of three of the list: the computer neither does always the same nor just anything.
+    fn pick<K: Ord>(&mut self, list: &[u16], key: impl Fn(u16) -> K) -> Option<u16> {
+        let some = [(); 3].map(|()| self.random(list.len()));
+        some.into_iter().filter_map(|k| list.get(k).copied()).max_by_key(|&n| key(n))
     }
 
     /// What a new action needs of the two: attacks go towards the other.

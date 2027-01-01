@@ -598,6 +598,8 @@ fn throws_at_walls() -> Result<()> {
         for n in 0..f.walled.len() {
             let mut fight = Fight::new(Mode::Watch, &[id, (id + 1) % all.len()], Rules::default());
             fight.stand(ground.clone());
+            // (nobody strikes besides)
+            fight.com = [false; 4];
             fight.phase = Phase::Play;
             let Some((did, becomes)) = fight.throw_at_wall(all, n) else {
                 let w = &f.walled[n];
@@ -617,7 +619,9 @@ fn throws_at_walls() -> Result<()> {
                     ensure!(ground.free(from, p.pos) == 1., "{} {did:x} goes through the wall", f.name);
                 }
             }
-            ensure!(fight.players[1].hp < life, "{} {did:x} does nothing", f.name);
+            // (the disc has two that do nothing)
+            let hurts = f.throws.get(usize::from(f.action(did).3)).is_none_or(|t| t.damage.iter().any(|&d| d > 0));
+            ensure!(!hurts || fight.players[1].hp < life, "{} {did:x} does nothing", f.name);
         }
     }
     println!("{count} throws at walls");
@@ -700,6 +704,43 @@ fn everybody_fights() -> Result<()> {
     }
     for doing in [Doing::Attack, Doing::Throw, Doing::Thrown, Doing::Blocked, Doing::Fall, Doing::Rise, Doing::Win] {
         assert!(seen.contains_key(&doing), "no {doing:?}");
+    }
+    Ok(())
+}
+#[test]
+fn the_computer_punishes_and_combines() -> Result<()> {
+    let Some(app) = open()? else { return Ok(()) };
+    let all = &app.data.fighters;
+    for skill in 0..3 {
+        // (hits in a row: 1, 2, 3, 4, 5 and more; holds; throws; ticks)
+        let (mut rows, mut words, mut throws, mut ticks) = ([0u32; 5], HashMap::new(), 0, 0);
+        for id in 0..all.len() {
+            let rules = Rules { skill, ..Rules::default() };
+            let mut f = Fight::new(Mode::Demo, &[id, (id + 7) % all.len()], rules);
+            let mut last = [0; 2];
+            while !f.finished() && ticks < 900_000 {
+                let before = [0, 1].map(|i| f.players[i].doing);
+                f.tick(all, &Input::default());
+                if f.phase != Phase::Play {
+                    continue;
+                }
+                ticks += 1;
+                for i in 0..2 {
+                    let now = f.players[i].combo;
+                    if now < last[i] {
+                        rows[usize::from(last[i]).min(5) - 1] += 1;
+                    }
+                    last[i] = now;
+                    throws += usize::from(f.players[i].doing == Doing::Thrown && before[i] != Doing::Thrown);
+                }
+                if let Some((w, 60, _)) = f.word {
+                    *words.entry(w).or_insert(0) += 1;
+                }
+            }
+        }
+        eprintln!("skill {skill}: {rows:?} in a row, {throws} thrown, {words:?}, {} s", ticks / 60);
+        let (long, holds) = (rows[2..].iter().sum::<u32>(), words.get("HOLD").copied().unwrap_or(0));
+        assert!(skill == 0 || (long >= 30 && holds >= 35), "{long} combinations, {holds} holds");
     }
     Ok(())
 }

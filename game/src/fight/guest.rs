@@ -38,6 +38,8 @@ const JOINTS: [(Joint, usize); 15] = [
 const LOUD: [f32; 2] = [crate::VOLUMES[1], crate::VOLUMES[2]];
 /// A foreign fighter has no holds to get out of a stun with: no stun is longer, in ticks.
 const LONGEST: u32 = 45;
+/// For how many ticks after an attack the other is open to a blow, as the computer sees it.
+const ENDS: u32 = 12;
 
 /// A file of the pack to hear, and how loud.
 pub type Call = (String, f32);
@@ -59,6 +61,10 @@ pub struct Guest {
     /// How many ticks the other is stunned yet by a hit of the guest's, or how long ago it sent them through the air.
     stunned: u32,
     sent: Option<u32>,
+    /// How many ticks ago the other's attack was over, if that is not long ago.
+    ended: u32,
+    /// How many ticks their entrance goes on.
+    entered: Option<u32>,
     /// The one in the hands had so much health when it began; and nobody else knows of it yet.
     pair: Option<i32>,
     caught: bool,
@@ -155,7 +161,7 @@ impl Guest {
         ensure!(id < catalog.fighters.len(), "no such fighter");
         let fighter = catalog.fighters.swap_remove(id);
         fighter.open(read)?;
-        let mut fight = Fight::new(Mode::Watch, &[ME; 2], Rules::default());
+        let mut fight = Fight::new(Mode::Watch, &[ME; 2], Rules { skill: 2, ..Rules::default() });
         fight.phase = Phase::Play;
         fight.com = [false; 4];
         fight.seed += 40503 * id as u32;
@@ -165,6 +171,8 @@ impl Guest {
             health: 10000,
             stunned: 0,
             sent: None,
+            ended: 0,
+            entered: None,
             pair: None,
             caught: false,
             pad: 0,
@@ -257,7 +265,7 @@ impl Guest {
         self.fight.cues.clear();
         self.fight.think = [0; 4];
         (self.stunned, self.sent, self.pair, self.caught) = (0, None, None, false);
-        (self.last, self.push) = (None, (Vec2::ZERO, 0));
+        (self.last, self.push, self.entered) = (None, (Vec2::ZERO, 0), None);
         self.calls.clear();
     }
     /// How long it takes, in ticks.
@@ -273,6 +281,23 @@ impl Guest {
         self.fight.players[0].action = common::STANCE;
         self.fight.players[0].was = None;
         u32::from(long) + 30
+    }
+    /// The same before the first round, with what they say; 0: they have no entrance.
+    pub fn enter(&mut self, at: Vec3, forward: Vec3) -> u32 {
+        self.pose(at, forward);
+        let data = self.data.clone();
+        if !self.fight.show(&data.all, 0, false) {
+            return 0;
+        }
+        self.entered = Some(0);
+        INTRO.into()
+    }
+    /// The camera of the entrance that goes on, of who stands on the left or on the right: from where, to where, and how
+    /// wide up and down.
+    pub fn shot(&self, seat: usize) -> Option<(Vec3, Vec3, f32)> {
+        let (n, p, mut c) = (self.entered?, self.me(), Camera::default());
+        c.show(on(p.pos, p.floor + CHEST), p.floor, p.face, &INTROS[seat % 2..=seat % 2], n, None);
+        Some((c.eye, c.target, c.fov))
     }
     pub fn reset(&mut self, at: Vec3, other: Vec3) {
         self.health = 10000;
@@ -326,7 +351,7 @@ impl Guest {
             b.juggled = 0;
         }
         let stands = usize::from(other.crouch);
-        let mut frame = 0;
+        let (mut frame, mut ended) = (0, 0);
         (b.doing, b.action) = match () {
             _ if other.down => (Down, common::LIE.start),
             _ if sent => (Fall, NONE),
@@ -345,12 +370,18 @@ impl Guest {
                 (Attack, action)
             }
             _ if other.guard => (Free, common::GUARD[stands]),
+            // (its own game does not say how long it takes them to end an attack)
+            _ if b.doing == Attack && b.frame > f.frames(b.action)[0] && self.ended < ENDS => {
+                self.ended += 1;
+                (frame, ended) = (f.length(f.action(b.action).0), self.ended);
+                (Attack, b.action)
+            }
             _ if other.crouch => (Free, common::CROUCH[0]),
             _ => (Free, common::STANCE),
         };
         b.lie = if other.down { b.lie.saturating_add(1) } else { 0 };
         b.motion = if b.action == NONE { f.action(common::STANCE).0 } else { f.action(b.action).0 };
-        b.frame = frame;
+        (b.frame, self.ended) = (frame, ended);
     }
 
     /// `pad`: of the thrower, for what a throw goes on with.
@@ -391,6 +422,7 @@ impl Guest {
         self.mirror(other);
         self.steer(pad, axis);
         self.fight.phase = Phase::Play;
+        self.entered = self.entered.map(|n| n + 1);
         let held = match fights {
             true if self.fight.com[0] => self.fight.ai(all, 0),
             true => self.pad,
@@ -1020,6 +1052,24 @@ mod tests {
             bad.push(format!("{who}: {on} of {} stomps", stomps.len()));
         }
         assert!(g[0].win(Vec3::ZERO, Vec3::Z) > 60);
+        // the entrance moves, and somebody says something
+        let (ticks, mut words, mut moved) = (g[0].enter(Vec3::ZERO, Vec3::Z), 0, 0.);
+        let first = g[0].matrices();
+        for _ in 0..ticks {
+            g[0].step(pad(0), &lying, Vec3::X, versus::Phase::Intro);
+            words += g[0].calls().iter().filter(|c| c.0.starts_with("line_")).count();
+            // (both ways, somebody is before the camera)
+            for (eye, target, fov) in [0, 1].map(|seat| g[0].shot(seat).expect("no camera")) {
+                let head = g[0].view().head.expect("no head") - eye;
+                assert!(head.angle_between(target - eye) < fov && head.length() < 6., "{who} is not in the picture");
+            }
+            moved = first.iter().zip(g[0].matrices()).map(|(a, b)| a.w_axis.distance(b.w_axis)).fold(moved, f32::max);
+        }
+        println!("{who}: enters in {ticks} ticks with {words} lines, moves by {moved:.1}");
+        // (and the last one nothing to say)
+        if moved < 0.1 || (words == 0 && who != "Genra") {
+            bad.push(format!("{who} enters with {words} lines, moves by {moved}"));
+        }
         // ahead twice and held: the dash becomes the run, without the stance between, and ends at the other
         for apart in [6., 2.4] {
             place(&mut g, apart);
@@ -1031,7 +1081,9 @@ mod tests {
                     was.push(g[0].me().action);
                 }
             }
-            if !was.windows(3).any(|w| w == [common::DASH[0], common::RUN, common::STOP]) {
+            // (the last one has no motion to stop with)
+            let stop = if f.can(common::STOP) { common::STOP } else { common::STANCE };
+            if !was.windows(3).any(|w| w == [common::DASH[0], common::RUN, stop]) {
                 bad.push(format!("{who}: runs from {apart} as {was:?}"));
             }
         }
