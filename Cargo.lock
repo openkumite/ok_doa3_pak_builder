@@ -267,7 +267,7 @@ dependencies = [
 
 [[package]]
 name = "doa3_pak"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -753,7 +753,7 @@ dependencies = [
 [[package]]
 name = "ok_doa3_converter"
 version = "0.1.0"
-source = "git+https://github.com/openkumite/ok_doa3_converter?branch=main#9fbd8ecd80ed49c00d6714ed9d68467092196c5d"
+source = "git+https://github.com/openkumite/ok_doa3_converter?branch=main#0a7fcf8e93df7492851dccd9c184692da614e0ec"
 dependencies = [
  "anyhow",
  "ok_converter_common",
@@ -763,7 +763,7 @@ dependencies = [
 
 [[package]]
 name = "ok_doa3_pak_builder"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "kumite_pak",

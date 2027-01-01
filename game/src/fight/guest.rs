@@ -214,7 +214,7 @@ impl Guest {
     pub fn checksum(&self) -> u64 {
         let p = self.me();
         let place = [p.pos.x, p.pos.y, p.height, p.floor, p.face.x, p.face.y, p.rise].map(f32::to_bits);
-        let own = [self.health as u32, p.motion.into(), p.frame.into(), p.struck, self.fight.seed];
+        let own = [self.health as u32, p.motion.into(), p.frame.into(), p.struck, self.fight.seed, p.mirrored.into()];
         place
             .into_iter()
             .chain(own)

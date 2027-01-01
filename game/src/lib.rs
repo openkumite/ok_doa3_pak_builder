@@ -899,7 +899,10 @@ impl Game for App {
             let s = &mut p.session;
             if let Some(f) = s.game.as_mut().filter(|f| f.ground.is_none()) {
                 match p.data.arenas[s.arena].ground() {
-                    Ok(g) => f.stand(g),
+                    Ok(g) => {
+                        f.stand(g);
+                        f.introduce(&p.data.fighters);
+                    }
                     Err(e) => sdk::exit(&format!("{TITLE}: {e:#}")),
                 }
             }

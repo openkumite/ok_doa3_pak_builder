@@ -96,6 +96,8 @@ pub mod op {
     /// A part of a throw's damage, in the victim's script.
     pub const HURT: u16 = 0xe;
     pub const SHAKE: u16 = 0x13;
+    /// One of `Fighter::mood`'s.
+    pub const FACE: u16 = 0x14;
     pub const STILL: u16 = 0x15;
     /// A hold catches it from here until ..
     pub const CATCH: [u16; 2] = [0x1a, 0x1b];
@@ -119,9 +121,16 @@ impl Script {
     }
 }
 
+/// What a face does, for the brows and lids and for the mouth: which shape, in how many ticks, how much of it then. The
+/// one that takes no time ends it.
+pub type Keys = [Vec<(u16, u16, f32)>; 2];
+
 #[derive(Deserialize)]
 pub struct Common {
     motions: String,
+    /// At rest, hit, .., and the last a blink.
+    #[serde(default)]
+    faces: Vec<Keys>,
     reactions: Vec<Reaction>,
     moves: HashMap<u16, Script>,
     #[serde(default)]
@@ -149,6 +158,8 @@ pub struct Fighter {
     pub cries: Vec<u16>,
     pub voice: String,
     motions: String,
+    #[serde(default)]
+    faces: Vec<Keys>,
     pub skeleton: [V3; NBONES],
     pub costumes: Vec<String>,
     pub actions: Vec<Action>,
@@ -165,6 +176,10 @@ pub struct Fighter {
     #[serde(default)]
     pub aid: Option<(f32, u16, usize)>,
     pub stomps: Vec<Stomp>,
+    #[serde(default)]
+    pub intros: Vec<Show>,
+    #[serde(default)]
+    pub wins: Vec<Show>,
     pub held: Vec<Vec<u16>>,
     pub grabs: Vec<Vec<u16>>,
     reactions: Vec<Reaction>,
@@ -185,6 +200,7 @@ pub struct Fighter {
 impl Default for Common {
     fn default() -> Self {
         Self {
+            faces: vec![],
             motions: String::new(),
             reactions: vec![],
             moves: HashMap::new(),
@@ -217,6 +233,20 @@ pub struct Paired {
 }
 /// A motion of `Fighter::paired`: its entry in the bits from 10 on.
 const PAIR: u16 = 0x8000;
+
+/// One of the camera's looks at somebody: [down, round them from before them (65536 a turn), degrees of picture, metres
+/// away, aside, up, ahead].
+pub type Look = [f32; 7];
+/// What a fighter does and says before a fight or when they have won.
+#[derive(Deserialize)]
+pub struct Show {
+    pub act: u16,
+    /// Only to this one.
+    pub foe: Option<String>,
+    pub text: Option<String>,
+    /// The camera: from one look to the other in so many ticks, one after the other.
+    pub shots: Vec<(Look, Look, u32)>,
+}
 
 /// A `.mot` file; its motions are read as they are asked for.
 struct Motions {
@@ -275,6 +305,10 @@ impl Fighter {
             }
         }
         Ok(())
+    }
+    /// What the face does for number `n` of a script: everybody's, then their own.
+    pub fn mood(&self, n: usize) -> Option<&Keys> {
+        self.common.faces.iter().chain(&self.faces).nth(n)
     }
     fn file(&self, n: u16) -> &Motions {
         if n & PAIR != 0
@@ -415,14 +449,11 @@ impl Fighter {
     pub fn grab(&self) -> Option<u16> {
         self.actions.iter().position(|a| a.2 == state::GRAB && a.3 == 0).map(|n| n as u16)
     }
-    /// The first action of state `s` that command set `set` can start.
-    /// Their motions for when they have won, mostly with a line of theirs. (the disc has one or two of each; no command
-    /// leads to some)
+    /// Their motions for when they have won, whoever it was.
     pub fn poses(&self) -> Vec<u16> {
-        // (some numbers only borrow another's)
-        let own = |&m: &u16| self.head(m).first().is_none_or(|p| p.1 == m) && self.has(m);
-        (650..660).chain(690..699).filter(own).collect()
+        self.wins.iter().filter(|s| s.foe.is_none()).map(|s| self.action(s.act).0).collect()
     }
+    /// The first action of state `s` that command set `set` can start.
     pub fn first(&self, set: usize, s: u8) -> Option<u16> {
         let acts = self.sets.get(set)?.iter().filter_map(|c| crate::commands::action(c));
         acts.into_iter().find(|&a| self.action(a).2 == s)
