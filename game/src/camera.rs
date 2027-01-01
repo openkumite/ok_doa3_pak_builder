@@ -210,6 +210,20 @@ impl Camera {
         self.target += (target - self.target) * part;
         (self.turn, self.set) = (0., true);
     }
+    /// From below at who falls past the sign, and down to the street with them.
+    /// At first, `high`, it stands under the tower's dome.
+    pub fn below(&mut self, falls: Vec3, floor: f32, high: bool) {
+        let (eye, target) = if high {
+            (Vec3::new(-5., -12., -36.), Vec3::new(1.5, 2., -16.))
+        } else {
+            let eye = Vec3::new(falls.x + 4.5, (falls.y - 6.).max(floor + 1.3), falls.z + 1.5);
+            (eye, falls + Vec3::Y * ((falls.y - floor) / 20.).min(1.5))
+        };
+        let part = if self.set { 0.25 } else { 1. };
+        self.eye += (eye - self.eye) * part;
+        self.target += (target - self.target) * part;
+        (self.turn, self.set) = (0., true);
+    }
     /// Whether it has come to the other side of the two: from now on it counts from there, on the line turned round.
     pub fn swap(&mut self) -> bool {
         let over = self.turn.abs() > FRAC_PI_2 + 0.15;

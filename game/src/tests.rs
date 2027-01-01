@@ -458,7 +458,23 @@ fn walls_burst_in_a_fall() -> Result<()> {
             for to in &falls.to {
                 let below = app.data.arenas.iter().find(|a| a.id == *to).with_context(|| format!("no {to}"))?;
                 let mut f = f.clone();
+                // (only the tower has two ways down: a window is the way to the street)
+                let letters = below.things.iter().filter(|t| t.kind == ground::LETTER).count();
+                if arena.id == "hon" && f.inside() == (letters > 0) {
+                    continue;
+                }
                 f.land(all, below.ground()?, falls.damage);
+                // (past the sign, letter by letter, to the street)
+                if letters > 0 {
+                    let time = f.time;
+                    let most = (0..230).map(|_| (f.tick(all, &Input::default()), f.broken.count_ones()).1);
+                    let most: Vec<_> = most.collect();
+                    ensure!(most.windows(2).all(|w| w[1] - w[0] < 2), "{most:?}");
+                    ensure!(f.broken.count_ones() as usize == letters, "{:b} burst", f.broken);
+                    ensure!(time - f.time < 100 && f.players.iter().all(|p| p.height < 1.), "still up there");
+                    came += letters;
+                    continue;
+                }
                 let again = below.falls.as_ref().is_some_and(|f| f.to.contains(&arena.id));
                 let debris = below.things.iter().filter(|t| t.kind == ground::DEBRIS && !again).count();
                 ensure!(f.blows.len() == debris && f.broken == 0, "{to}: {:?}", f.blows);
@@ -993,6 +1009,60 @@ fn moves_end_as_one_stands() -> Result<()> {
         println!("{}: {} moves, {turned} mirrored, jump: {jumps:?}", f.name, ends.len());
         // (the last one always stands the same way)
         ensure!((turned > 0 || f.id == "bni") && jumps.len() * 3 < ends.len() * 2, "{}", f.name);
+    }
+    Ok(())
+}
+
+/// Who stands free looks the other in the eyes, whoever it is, while they fight: not at the floor.
+#[test]
+fn eyes_meet() -> Result<()> {
+    let Some(app) = open()? else { return Ok(()) };
+    let all = &app.data.fighters;
+    let mut off = vec![];
+    for a in 0..all.len() {
+        for b in [0, 12] {
+            let mut f = Fight::new(Mode::Watch, &[a, b], Rules::default());
+            f.stand(app.data.arenas[0].ground()?);
+            let mut free = 0;
+            for _ in 0..3000 {
+                f.tick(all, &Input::default());
+                let p = &f.players;
+                let both = f.phase == Phase::Play && p.iter().all(|p| p.doing == Doing::Free);
+                free = if both && p[0].pos.distance(p[1].pos) > 1. { free + 1 } else { 0 };
+                // (by then the heads are there)
+                if free > 15 {
+                    let seen = [0, 1].map(|i| p[i].seen(all));
+                    let eye = |i: usize| seen[i][15].1.midpoint(seen[i][16].1);
+                    off.extend(
+                        [0, 1].map(|i| (seen[i][1].0 * Vec3::Z).angle_between(eye(1 - i) - eye(i)).to_degrees()),
+                    );
+                }
+            }
+        }
+    }
+    off.sort_by(f32::total_cmp);
+    let at = |k: usize| off.get(off.len() * k / 100).copied().unwrap_or(180.);
+    println!("{} looks: half within {}, most within {}", off.len(), at(50), at(95));
+    ensure!(off.len() > 300 && at(50) < 5. && at(95) < 20., "{}: {} {}", off.len(), at(50), at(95));
+    Ok(())
+}
+/// Jann Lee hops, then goes on without a jump into the stance he stays in.
+#[test]
+fn a_stance_goes_on_into_the_next() -> Result<()> {
+    let Some(app) = open()? else { return Ok(()) };
+    let all = &app.data.fighters;
+    for a in 0..all.len() {
+        let mut f = Fight::new(Mode::Practice, &[a, 1], Rules::default());
+        f.stand(app.data.arenas[0].ground()?);
+        let mut was: Option<Vec<Vec3>> = None;
+        for t in 0..600 {
+            f.tick(all, &Input::default());
+            let now: Vec<_> = f.players[0].seen(all).iter().take(15).map(|b| b.1).collect();
+            let far = was.iter().flatten().zip(&now).map(|(a, b)| a.distance(*b)).fold(0., f32::max);
+            assert!(t < 100 || far < 0.2, "{} at {t}: {far}", all[a].name);
+            was = Some(now);
+        }
+        assert_eq!(f.players[0].action, if all[a].name == "Jann Lee" { 0x102 } else { 0 });
     }
     Ok(())
 }

@@ -468,8 +468,14 @@ impl Session {
     }
     /// The arena one falls into from here.
     fn next(&self, data: &Catalog) -> Result<Option<usize>> {
-        let Some(falls) = &data.arenas[self.place(data)].falls else { return Ok(None) };
-        let to = &falls.to[self.lot as usize % falls.to.len()];
+        let from = &data.arenas[self.place(data)];
+        let Some(falls) = &from.falls else { return Ok(None) };
+        // (the tower: down its shaft into the first, out of a window into the last)
+        let way = match &self.game {
+            Some(f) if from.things.iter().any(|t| t.kind == ground::PANEL) => usize::from(!f.inside()),
+            _ => self.lot as usize,
+        };
+        let to = &falls.to[way % falls.to.len()];
         data.arenas.iter().position(|a| a.id == *to).with_context(|| format!("no arena {to}")).map(Some)
     }
     /// The fight goes on in the arena below.

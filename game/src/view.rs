@@ -1240,6 +1240,24 @@ pub fn cards(eye: Vec3, target: Vec3, lit: Vec3, all: &[Puff]) -> (Vec<Vertex>, 
                 light.extend([q[0], q[1], q[2], q[0], q[2], q[3]]);
                 flash = Some((color, p.at));
             }
+            Fx::Burst => {
+                // (a flash, and smoke that grows in its light)
+                let at = p.at + axes[2] * 0.3;
+                let (from, there) = small(3);
+                let color = Vec3::new(1.3, 1.6, 2.2) * (1. - age / 14.).max(0.);
+                let q = card(axes, at, Vec2::splat(2.2), from, there, color.extend(1.));
+                light.extend([q[0], q[1], q[2], q[0], q[2], q[3]]);
+                let (from, there) = small(0);
+                over.extend(card(
+                    axes,
+                    at,
+                    Vec2::splat(1. + age / 25.),
+                    from,
+                    there,
+                    Vec4::new(1., 1., 1., left * 0.9),
+                ));
+                flash = Some((Vec3::splat(1.5) * left, p.at));
+            }
             Fx::Splash => {
                 let k = p.age.min(16) as f32;
                 let from = Vec2::new(k % 4., (k / 4.).floor()) * 128. + Vec2::Y * 192.;
