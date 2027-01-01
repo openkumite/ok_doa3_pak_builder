@@ -385,6 +385,33 @@ fn meets(a: Vec3, b: Vec3, [p, q, r]: &[Vec3; 3]) -> bool {
     let [s, t, part] = [from.dot(h), way.dot(k), v.dot(k)].map(|x| x / n);
     n.abs() > 1e-9 && s >= 0. && t >= 0. && s + t <= 1. && (0. ..0.95).contains(&part)
 }
+
+/// Streets whose wet road is see-through: the disc draws some far houses after it, so that it hides their feet.
+const STREETS: [&str; 2] = ["/hn2.", "/hn3."];
+/// Leaves of triangles only what is over a height.
+fn over(vertices: &mut Vec<Vertex>, indices: &mut Vec<u32>, high: f32) {
+    for t in std::mem::take(indices).as_chunks::<3>().0 {
+        let first = vertices.len() as u32;
+        for (k, &i) in t.iter().enumerate() {
+            let (a, b) = (vertices[i as usize], vertices[t[(k + 1) % 3] as usize]);
+            if a.pos[1] >= high {
+                vertices.push(a);
+            }
+            if (a.pos[1] >= high) != (b.pos[1] >= high) {
+                let part = (high - a.pos[1]) / (b.pos[1] - a.pos[1]);
+                let (mut v, all): (Vertex, [f32; 17]) = (a, bytemuck::cast(b));
+                for (x, y) in bytemuck::cast_mut::<_, [f32; 17]>(&mut v).iter_mut().zip(all) {
+                    *x += (y - *x) * part;
+                }
+                vertices.push(v);
+            }
+        }
+        for k in first + 2..vertices.len() as u32 {
+            indices.extend([first, k - 1, k]);
+        }
+    }
+}
+
 /// Whether a picture that is seen through, around all of it `b`, is of branches: as large as a tree is, no glass and
 /// nothing that flows.
 fn leafy(look: &serde_json::Value, b: Bounds) -> bool {
@@ -641,9 +668,12 @@ impl Model {
                 left[ch.node] = true;
             }
             let mut going: Vec<usize> = (0..left.len()).filter(|&i| left[i]).collect();
+            let mut since = vec![0; left.len()];
             // (and large things that are there nearly always: DOATEC's floor)
             for ch in &clip.channels {
                 if let Track::S(v) = &ch.track {
+                    let first = ch.times.iter().zip(v).find(|x| x.1.max_element() > 0.);
+                    since[ch.node] = first.map_or(0, |x| (x.0 * 60.) as u32);
                     let ends = ch.times.iter().skip(1).copied().chain([clip.duration]);
                     let on: f32 = ch
                         .times
@@ -656,7 +686,8 @@ impl Model {
                     left[ch.node] = on < clip.duration * 0.9 || size[ch.node] < 100;
                 }
             }
-            going.sort_by_key(|&i| size[i]);
+            // (of a flock those that are there first: the others are its birds with their wings elsewhere)
+            going.sort_by_key(|&i| (size[i], since[i]));
             let mut room = MOST;
             for i in going {
                 // (a vertex or two a triangle)
@@ -705,6 +736,7 @@ impl Model {
         }
         let fades = |node: usize| this.extras.iter().any(|(i, e)| *i == node && !e.alpha.is_empty());
         let (mut before, mut k, mut sheens) = (usize::MAX, 0, vec![]);
+        let (road, mut laid) = (floor.filter(|_| STREETS.iter().any(|s| file.contains(s))), false);
         for p in &m.prims {
             let node = p.node as usize;
             k = if node == before { k + 1 } else { 0 };
@@ -748,7 +780,7 @@ impl Model {
             let bare = look["alphaMode"].is_null() && p.texture.is_some_and(|t| skins.get(t).is_some_and(|s| *s));
             let factor =
                 [0, 1, 2, 3].map(|c| look["pbrMetallicRoughness"]["baseColorFactor"][c].as_f64().unwrap_or(1.) as f32);
-            let vertices: Vec<_> = m
+            let mut vertices: Vec<_> = m
                 .vertices
                 .get(lo..=hi)
                 .context("bad vertex")?
@@ -776,11 +808,18 @@ impl Model {
                     Vertex { pos: v.pos, normal: Vec3::from(v.normal).extend(16.).into(), uv: v.uv, color, material }
                 })
                 .collect();
-            let indices: Vec<_> = ix.iter().map(|i| i - lo as u32).collect();
+            let mut indices: Vec<_> = ix.iter().map(|i| i - lo as u32).collect();
             let texture = p.texture.map_or(0, |t| 1 + t as u32);
             let out = if actor && look["doubleSided"] == false { 0.0015 } else { 0. };
             let changes = moves || mirrors || scroll != Vec2::ZERO;
             let source = if changes { (lo..=hi).collect() } else { vec![] };
+            if let Some(high) = road.filter(|_| !changes && extras["sheen"].is_null()) {
+                if surface == Surface::Translucent && vertices.iter().all(|v| (v.pos[1] - high).abs() < 0.4) {
+                    laid = true;
+                } else if laid {
+                    over(&mut vertices, &mut indices, high - 0.4);
+                }
+            }
             let local =
                 if skin.is_none() && rest[node].determinant() != 0. { rest[node].inverse() } else { Mat4::IDENTITY };
             let like = |q: &Part| {
@@ -795,8 +834,12 @@ impl Model {
             let with = match (actor, surface) {
                 (true, _) => None,
                 (_, Surface::Scenery) => this.parts.iter().rposition(like),
-                // (sprites that come and go are too faint and small for their order to matter)
-                _ if moves => this.parts.iter().rposition(like),
+                // (nor do sprites that come and go cross what stays: a neon sign is under the wet road that mirrors it)
+                _ if moves => this
+                    .parts
+                    .iter()
+                    .rposition(like)
+                    .filter(|&n| this.parts[n..].iter().all(|q| q.moves || q.surface != Surface::Translucent)),
                 _ => this.parts.len().checked_sub(1).filter(|&n| like(&this.parts[n])),
             };
             // silk, satin and metal have a second picture over the first
@@ -1502,6 +1545,19 @@ mod tests {
         share(&mut clip);
         assert_eq!(clip.channels.iter().filter(|c| c.times.is_empty()).count(), 2);
         assert_eq!(all(&clip), was);
+    }
+
+    #[test]
+    fn a_road_hides_what_is_under_it() {
+        let at = |x: f32, y: f32| Vertex { pos: [x, y, 0.], uv: [x, y], ..Vertex::default() };
+        let (mut v, mut ix) = (vec![at(0., -2.), at(2., -2.), at(0., 2.), at(9., -1.)], vec![0, 1, 2, 0, 1, 3]);
+        over(&mut v, &mut ix, 0.);
+        let left: Vec<_> = ix.iter().map(|&i| (v[i as usize].pos[0], v[i as usize].pos[1], v[i as usize].uv)).collect();
+        assert_eq!(left, [(1., 0., [1., 0.]), (0., 2., [0., 2.]), (0., 0., [0., 0.])]);
+        // two corners over it: two triangles
+        let (mut v, mut ix) = (vec![at(0., 1.), at(2., 1.), at(0., -1.)], vec![0, 1, 2]);
+        over(&mut v, &mut ix, 0.);
+        assert!(ix.len() == 6 && ix.iter().all(|&i| v[i as usize].pos[1] >= 0.));
     }
 
     #[test]
