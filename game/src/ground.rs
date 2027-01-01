@@ -52,6 +52,10 @@ pub struct Falls {
 /// arena. (0: it stands there by itself.)
 pub const PANEL: u8 = 1;
 pub const DEBRIS: u8 = 2;
+/// A letter of a neon sign high over the arena: it bursts as somebody falls past it.
+pub const LETTER: u8 = 3;
+/// The tower's window, seen from below as they fall out of it.
+pub const PANE: u8 = 4;
 /// A pillar, a tree, a vase.
 #[derive(Clone, Deserialize)]
 pub struct Post {
@@ -59,6 +63,9 @@ pub struct Post {
     pub kind: u8,
     pub at: Vec2,
     pub radius: f32,
+    /// How high it is; where the middle of a letter is.
+    #[serde(default)]
+    pub high: f32,
     /// It is no more after somebody was thrown at it; others only shed something.
     pub breaks: bool,
     /// Which set of the arena's pieces it leaves, and how far from their place.
@@ -276,7 +283,8 @@ mod tests {
             turn: 0.,
             blind: None,
         };
-        let post = Post { kind: 0, at: Vec2::new(1., 0.), radius: 0.3, breaks: true, pieces: None, sounds: vec![] };
+        let post =
+            Post { kind: 0, at: Vec2::new(1., 0.), radius: 0.3, high: 2., breaks: true, pieces: None, sounds: vec![] };
         let g = Ground::new(&f, &[0; 18]).unwrap().with("cav", &[post]).unwrap();
         // from the front, past its middle in one step, and beside it
         for to in [Vec2::new(0.8, 0.), Vec2::new(2., 0.)] {

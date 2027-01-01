@@ -447,9 +447,11 @@ fn walls_burst_in_a_fall() -> Result<()> {
             let mut f = Fight::new(Mode::Watch, &[n % all.len(), (n + 1) % all.len()], Rules::default());
             f.stand(ground.clone());
             f.phase = Phase::Play;
-            if !f.throw_over(all, edge) {
+            let mut rolls = f.clone();
+            if !f.throw_over(all, edge, false) {
                 continue;
             }
+            ensure!(!rolls.throw_over(all, edge, true), "{}: one who rolls goes over at {}", arena.id, edge.0);
             let panels = ground.panel(edge.0).is_some();
             let gone = (0..300).any(|_| f.tick(all, &Input::default()) == Event::Drop);
             ensure!(gone, "{}: nobody falls at {}", arena.id, edge.0);
@@ -458,7 +460,36 @@ fn walls_burst_in_a_fall() -> Result<()> {
             for to in &falls.to {
                 let below = app.data.arenas.iter().find(|a| a.id == *to).with_context(|| format!("no {to}"))?;
                 let mut f = f.clone();
+                // (only the tower has two ways down: a window is the way to the street)
+                let letters = below.things.iter().filter(|t| t.kind == ground::LETTER).count();
+                if arena.id == "hon" && f.inside() == (letters > 0) {
+                    continue;
+                }
                 f.land(all, below.ground()?, falls.damage);
+                // (past the sign, letter by letter, to the street)
+                if letters > 0 {
+                    let time = f.time;
+                    let most = (0..290).map(|_| (f.tick(all, &Input::default()), f.broken.count_ones()).1);
+                    let most: Vec<_> = most.collect();
+                    ensure!(most.windows(2).all(|w| w[1] - w[0] < 2), "{most:?}");
+                    // (one crash, with the first of them)
+                    let crash = |t: &ground::Post| t.kind == ground::LETTER && !t.sounds.is_empty();
+                    ensure!(below.things.iter().filter(|t| crash(t)).count() == 1, "{to}: no crash");
+                    // (and the window they came out of)
+                    ensure!(f.broken.count_ones() as usize == letters + 1, "{:b} burst", f.broken);
+                    ensure!(time - f.time < 130 && f.players.iter().all(|p| p.height < 1.), "still up there");
+                    came += letters;
+                    continue;
+                }
+                // (they lie there until the other one has come down and stands)
+                let mut g = f.clone();
+                let mut both = (0..240).map(|_| {
+                    g.tick(all, &Input::default());
+                    [&g.players[0], &g.players[1]].map(|p| p.doing)
+                });
+                let stands = both.find(|d| !matches!(d[1], Doing::Jump | Doing::JumpAttack | Doing::Land));
+                let lies = stands.context("nobody comes after them")?[0];
+                ensure!(lies == Doing::Down, "{to}: {lies:?} as the other one stands");
                 let again = below.falls.as_ref().is_some_and(|f| f.to.contains(&arena.id));
                 let debris = below.things.iter().filter(|t| t.kind == ground::DEBRIS && !again).count();
                 ensure!(f.blows.len() == debris && f.broken == 0, "{to}: {:?}", f.blows);
@@ -468,6 +499,29 @@ fn walls_burst_in_a_fall() -> Result<()> {
         println!("{}: {burst} burst, {came} came down", arena.id);
     }
     ensure!(burst > 5 && came > 5, "{burst} burst, {came} came down");
+    Ok(())
+}
+/// Off Lorelei's balcony one falls onto the roof, and from there into the courtyard or onto the terrace.
+#[test]
+fn lorelei_goes_down_over_the_roof() -> Result<()> {
+    let Some(mut app) = open()? else { return Ok(()) };
+    app.session.page = Page::Battle;
+    let mut ways = std::collections::BTreeSet::new();
+    for (k, arena) in app.data.arenas.iter().enumerate().filter(|a| a.1.id.starts_with("cas")) {
+        let ground = arena.ground()?;
+        for edge in ground.edges() {
+            let mut f = Fight::new(Mode::Watch, &[0, 1], Rules::default());
+            f.stand(ground.clone());
+            f.phase = Phase::Play;
+            if f.throw_over(&app.data.fighters, edge, false) {
+                (app.session.arena, app.session.below, app.session.game) = (k, None, Some(f));
+                let next = app.session.next(&app.data)?.context("nothing below")?;
+                ways.insert((arena.id.as_str(), app.data.arenas[next].id.as_str()));
+            }
+        }
+    }
+    let all = [("cas", "cas1"), ("cas1", "cas2"), ("cas1", "cas3"), ("cas2", "cas3"), ("cas3", "cas4")];
+    ensure!(ways.iter().eq(&all), "{ways:?}");
     Ok(())
 }
 /// In a tag battle every fighter has a throw with every partner: that one comes, stays, and the other goes.
@@ -596,7 +650,9 @@ fn everybody_fights() -> Result<()> {
             let from = f.players.iter().map(|p| p.pos).collect::<Vec<_>>();
             let event = f.tick(all, &Input::default());
             let ground = f.ground.clone().context("no ground")?;
-            let inside = !matches!(f.phase, Phase::Ready(_) | Phase::Drop(..));
+            // (a replay starts and ends somewhere else)
+            let jumps = matches!(f.phase, Phase::Ready(_) | Phase::Drop(..) | Phase::Replay(_));
+            let inside = !jumps && !matches!(f.phase, Phase::Result(n) if n == crate::fight::REPLAY + 1);
             for (p, from) in f.players.iter().zip(from).filter(|_| inside) {
                 assert_eq!(ground.free(from, p.pos), 1., "{id} goes through a wall at {}", p.pos);
             }
@@ -627,7 +683,7 @@ fn everybody_fights() -> Result<()> {
                 *words.entry(w).or_insert(0) += 1;
             }
             for p in &f.players {
-                assert!((-90. ..9.1).contains(&p.height), "{id} {}", p.height);
+                assert!((-90. ..200.1).contains(&p.height), "{id} {}", p.height);
                 let bones = p.seen(all);
                 assert!(bones.iter().all(|b| b.1.is_finite() && b.0.is_finite()));
                 *seen.entry(p.doing).or_default() += 1;
@@ -993,6 +1049,122 @@ fn moves_end_as_one_stands() -> Result<()> {
         println!("{}: {} moves, {turned} mirrored, jump: {jumps:?}", f.name, ends.len());
         // (the last one always stands the same way)
         ensure!((turned > 0 || f.id == "bni") && jumps.len() * 3 < ends.len() * 2, "{}", f.name);
+    }
+    Ok(())
+}
+
+/// Who stands free looks the other in the eyes, whoever it is, while they fight: not at the floor.
+#[test]
+fn eyes_meet() -> Result<()> {
+    let Some(app) = open()? else { return Ok(()) };
+    let all = &app.data.fighters;
+    let mut off = vec![];
+    for a in 0..all.len() {
+        for b in [0, 12] {
+            let mut f = Fight::new(Mode::Watch, &[a, b], Rules::default());
+            f.stand(app.data.arenas[0].ground()?);
+            let mut free = 0;
+            for _ in 0..3000 {
+                f.tick(all, &Input::default());
+                let p = &f.players;
+                let both = f.phase == Phase::Play && p.iter().all(|p| p.doing == Doing::Free);
+                free = if both && p[0].pos.distance(p[1].pos) > 1. { free + 1 } else { 0 };
+                // (by then the heads are there)
+                if free > 15 {
+                    let seen = [0, 1].map(|i| p[i].seen(all));
+                    let eye = |i: usize| seen[i][15].1.midpoint(seen[i][16].1);
+                    off.extend(
+                        [0, 1].map(|i| (seen[i][1].0 * Vec3::Z).angle_between(eye(1 - i) - eye(i)).to_degrees()),
+                    );
+                }
+            }
+        }
+    }
+    off.sort_by(f32::total_cmp);
+    let at = |k: usize| off.get(off.len() * k / 100).copied().unwrap_or(180.);
+    println!("{} looks: half within {}, most within {}", off.len(), at(50), at(95));
+    ensure!(off.len() > 300 && at(50) < 5. && at(95) < 20., "{}: {} {}", off.len(), at(50), at(95));
+    Ok(())
+}
+/// Jann Lee hops, then goes on without a jump into the stance he stays in.
+#[test]
+fn a_stance_goes_on_into_the_next() -> Result<()> {
+    let Some(app) = open()? else { return Ok(()) };
+    let all = &app.data.fighters;
+    for a in 0..all.len() {
+        let mut f = Fight::new(Mode::Practice, &[a, 1], Rules::default());
+        f.stand(app.data.arenas[0].ground()?);
+        let mut was: Option<Vec<Vec3>> = None;
+        for t in 0..600 {
+            f.tick(all, &Input::default());
+            let now: Vec<_> = f.players[0].seen(all).iter().take(15).map(|b| b.1).collect();
+            let far = was.iter().flatten().zip(&now).map(|(a, b)| a.distance(*b)).fold(0., f32::max);
+            assert!(t < 100 || far < 0.2, "{} at {t}: {far}", all[a].name);
+            was = Some(now);
+        }
+        assert_eq!(f.players[0].action, if all[a].name == "Jann Lee" { 0x102 } else { 0 });
+    }
+    Ok(())
+}
+/// Nobody is seen in the floor, nor (but for throws and blows) in the other one.
+#[test]
+fn bodies_are_solid() -> Result<()> {
+    use kumite_assets::console::formats::gltf_model::ModelData;
+    use ok_doa3_converter::character::BONE_NAMES;
+    let Some(app) = open()? else { return Ok(()) };
+    let all = &app.data.fighters;
+    let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(std::env::var("OK_DOA3_PAK")?)?))?;
+    let mut skins = vec![];
+    for f in all {
+        let name = format!("assets/{}", f.costumes[0].trim_start_matches("assets/"));
+        let size = pak.size(&name).with_context(|| format!("no {name}"))?;
+        let bytes = pak.read_part(&name, 0, size as _)?;
+        let m = ModelData::from_glb(&bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let joints = crate::glb::Info::read(&bytes)?.skins(&bytes)?;
+        let bones: Vec<_> = BONE_NAMES.iter().filter_map(|b| m.nodes.iter().position(|n| n.name == *b)).collect();
+        skins.push(crate::view::outline(&m, &joints[0], &bones));
+    }
+    let (mut lying, mut float, mut sunk) = (0, 0, [0; 2]);
+    let mut close: std::collections::BTreeMap<String, [u32; 2]> = Default::default();
+    for seed in 0..38 {
+        let (i, j) = (seed % all.len(), (seed * 7 + 5) % all.len());
+        let mut g = Fight::new(Mode::Watch, &[i, j], Rules::default());
+        g.stand(app.data.arenas[seed % app.data.arenas.len()].ground()?);
+        for t in 0..2400 {
+            g.tick(all, &Input::default());
+            if g.phase != Phase::Play || t % 4 != 0 {
+                continue;
+            }
+            let mut both = vec![];
+            for p in &g.players {
+                let (bones, skin) = (p.seen(all), &skins[p.fighter]);
+                let low = |b: &crate::data::Bones| {
+                    skin.iter().map(|s| (b[s.0].1 + b[s.0].0 * s.1).y - p.floor).fold(f32::MAX, f32::min)
+                };
+                let rests = crate::view::rest_on(&bones, skin, p.floor);
+                assert!(rests.iter().all(|b| b.0.is_finite() && b.1.is_finite()));
+                sunk[0] += usize::from(low(&bones) < -0.03);
+                sunk[1] += usize::from(low(&rests) < -0.03);
+                if p.doing == Doing::Down {
+                    lying += 1;
+                    float += usize::from(low(&rests) > 0.05);
+                }
+                both.push(rests);
+            }
+            let d = [g.players[0].doing, g.players[1].doing];
+            let lie = d.contains(&Doing::Down);
+            let mut who = d.map(|d| format!("{d:?}"));
+            who.sort();
+            let e = close.entry(who.join("+")).or_default();
+            e[0] += 1;
+            e[1] += u32::from(crate::fight::inside(&both[0], &both[1], lie).0 > 0.08);
+        }
+    }
+    ensure!(sunk[0] > 1000 && sunk[1] < 20, "in the floor {sunk:?}");
+    ensure!(lying > 1000 && float * 20 < lying, "{float} of {lying} float");
+    for who in ["Free+Free", "Down+Free", "Attack+Free", "Attack+Blocked"] {
+        let [all, bad] = close[who];
+        ensure!(all > 100 && bad * 50 < all, "{who}: {bad} of {all} in each other");
     }
     Ok(())
 }

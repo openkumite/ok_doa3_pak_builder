@@ -46,7 +46,7 @@ const OPTIONS_LEN: usize = 4;
 /// The stage select's: which row of its names and which picture (sheet, column, row), and the arenas there.
 type Stage = (usize, [usize; 3], &'static [&'static str]);
 const STAGES: [Stage; 16] = [
-    (0, [1, 0, 1], &["cas", "cs2", "cas3", "cas4"]),
+    (0, [1, 0, 1], &["cas", "cs2", "cas1", "cas2", "cas3", "cas4"]),
     (1, [0, 1, 3], &["chn"]),
     (2, [0, 0, 3], &["hon", "hn2", "hon1"]),
     (3, [1, 0, 0], &["hil", "hl2", "hl21", "hl22"]),
@@ -468,8 +468,23 @@ impl Session {
     }
     /// The arena one falls into from here.
     fn next(&self, data: &Catalog) -> Result<Option<usize>> {
-        let Some(falls) = &data.arenas[self.place(data)].falls else { return Ok(None) };
-        let to = &falls.to[self.lot as usize % falls.to.len()];
+        let from = &data.arenas[self.place(data)];
+        let Some(falls) = &from.falls else { return Ok(None) };
+        // (the tower: down its shaft into the first, out of a window into the last)
+        let way = match &self.game {
+            Some(f) if from.things.iter().any(|t| t.kind == ground::PANEL) => usize::from(!f.inside()),
+            // (Lorelei's places lie below each other: to the one that is ahead)
+            Some(f) if from.id.starts_with("cas") => {
+                let ahead = |to: &String| {
+                    let below = data.arenas.iter().find(|a| a.id == *to);
+                    below.map_or(-1., |a| f.heads(a.floor.start.into()))
+                };
+                let ways = falls.to.iter().map(ahead).enumerate();
+                ways.max_by(|a, b| a.1.total_cmp(&b.1)).map_or(0, |w| w.0)
+            }
+            _ => self.lot as usize,
+        };
+        let to = &falls.to[way % falls.to.len()];
         data.arenas.iter().position(|a| a.id == *to).with_context(|| format!("no arena {to}")).map(Some)
     }
     /// The fight goes on in the arena below.

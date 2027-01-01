@@ -41,10 +41,9 @@ pub mod react {
     pub const PAIRS: u16 = 0x4176;
 }
 
-/// Motion, way to stand, state, attack.
+/// Motion, what follows it, state, attack.
 #[derive(Clone, Copy, Deserialize)]
-#[expect(dead_code, reason = "a place in the list")]
-pub struct Action(pub u16, u8, pub u8, pub u8);
+pub struct Action(pub u16, pub u8, pub u8, pub u8);
 /// Motion, state, ticks (255: as long as the motion), launch (255: none), whether the side of the blow mirrors it.
 #[derive(Clone, Copy, Deserialize)]
 pub struct Reaction(pub u16, pub u8, pub u8, pub u8, #[serde(default)] pub bool);
