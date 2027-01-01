@@ -96,6 +96,8 @@ pub mod op {
     /// A part of a throw's damage, in the victim's script.
     pub const HURT: u16 = 0xe;
     pub const SHAKE: u16 = 0x13;
+    /// One of `Fighter::mood`'s.
+    pub const FACE: u16 = 0x14;
     pub const STILL: u16 = 0x15;
     /// A hold catches it from here until ..
     pub const CATCH: [u16; 2] = [0x1a, 0x1b];
@@ -119,9 +121,16 @@ impl Script {
     }
 }
 
+/// What a face does, for the brows and lids and for the mouth: which shape, in how many ticks, how much of it then. The
+/// one that takes no time ends it.
+pub type Keys = [Vec<(u16, u16, f32)>; 2];
+
 #[derive(Deserialize)]
 pub struct Common {
     motions: String,
+    /// At rest, hit, .., and the last a blink.
+    #[serde(default)]
+    faces: Vec<Keys>,
     reactions: Vec<Reaction>,
     moves: HashMap<u16, Script>,
     #[serde(default)]
@@ -149,6 +158,8 @@ pub struct Fighter {
     pub cries: Vec<u16>,
     pub voice: String,
     motions: String,
+    #[serde(default)]
+    faces: Vec<Keys>,
     pub skeleton: [V3; NBONES],
     pub costumes: Vec<String>,
     pub actions: Vec<Action>,
@@ -189,6 +200,7 @@ pub struct Fighter {
 impl Default for Common {
     fn default() -> Self {
         Self {
+            faces: vec![],
             motions: String::new(),
             reactions: vec![],
             moves: HashMap::new(),
@@ -293,6 +305,10 @@ impl Fighter {
             }
         }
         Ok(())
+    }
+    /// What the face does for number `n` of a script: everybody's, then their own.
+    pub fn mood(&self, n: usize) -> Option<&Keys> {
+        self.common.faces.iter().chain(&self.faces).nth(n)
     }
     fn file(&self, n: u16) -> &Motions {
         if n & PAIR != 0

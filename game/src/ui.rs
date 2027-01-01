@@ -877,7 +877,7 @@ impl Screen<'_> {
             // the title goes over a fight that plays by itself
             return self.opening(g);
         }
-        let posing = matches!(f.phase, Phase::Result(50..) | Phase::Replay(_) | Phase::Intro(..));
+        let posing = matches!(f.phase, Phase::Result(POSE..) | Phase::Replay(_) | Phase::Intro(..));
         if !posing {
             for i in 0..f.players.len() {
                 self.life(f, i);
@@ -895,6 +895,9 @@ impl Screen<'_> {
         }
         match f.phase {
             Phase::Intro(..) => {}
+            // (it flickers on)
+            Phase::Replay(0..6) => {}
+            Phase::Replay(n @ 24..57) if (n / 6) % 2 == 0 => {}
             Phase::Replay(_) => self.word(400., 1., "REPLAY"),
             Phase::Ready(n) => self.word(236., 1., if n > 28 { "GET READY" } else { "FIGHT !!" }),
             Phase::Result(n) if n < 50 => {

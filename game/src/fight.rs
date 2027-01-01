@@ -8,7 +8,7 @@ pub mod guest;
 use crate::{
     camera::{Camera, Shot},
     commands::{self, AHEAD, BACK, DOWN, F, K, Now, P, Ring, UP, Way},
-    data::{Bones, Fighter, Look, NONE, Paired, Reaction, Show, Stomp, Walled, ground, op, react, state},
+    data::{Bones, Fighter, Keys, Look, NONE, Paired, Reaction, Show, Stomp, Walled, ground, op, react, state},
     ground::{DEBRIS, Ground, PANEL, Stop},
 };
 use glam::{Quat, Vec2, Vec3, Vec3Swizzles};
@@ -322,6 +322,71 @@ pub struct Player {
     met: Vec2,
     /// Whose file the motion is from, when it is not their own: who throws has the victim's motions too.
     lent: Option<usize>,
+    pub mood: Mood,
+}
+
+/// How much is seen of each shape of the brows and of the mouth, by the numbers the tracks have for them; 0: at rest.
+pub type Shapes = [[f32; 24]; 2];
+const fn at_rest() -> Shapes {
+    let mut one = [0.; 24];
+    one[0] = 1.;
+    [one; 2]
+}
+pub const REST: Shapes = at_rest();
+/// What somebody's face does.
+#[derive(Clone)]
+pub struct Mood {
+    pub now: Shapes,
+    from: Shapes,
+    /// Whose track, which, and at which key of each half, since how many ticks.
+    track: Option<(usize, usize)>,
+    at: [(usize, u16); 2],
+    /// Until they blink.
+    idle: u32,
+}
+impl Mood {
+    const BLINK: usize = 7;
+    pub fn new(idle: u32) -> Self {
+        Self { now: REST, from: REST, track: None, at: [(0, 0); 2], idle }
+    }
+    pub fn start(&mut self, who: usize, track: usize) {
+        (self.from, self.track, self.at) = (self.now, Some((who, track)), [(0, 0); 2]);
+    }
+    /// The next tick: from key to key, straight. `seed`: when they blink next.
+    fn act(&mut self, all: &[Fighter], seed: u32) {
+        let Some(keys) = self.track.and_then(|(who, n)| all[who].mood(n)) else {
+            self.track = None;
+            self.idle = self.idle.saturating_sub(1);
+            if self.idle == 0 {
+                self.idle = 60 + seed * 37 % 180;
+                self.start(0, Self::BLINK);
+            }
+            return;
+        };
+        if self.play(keys) {
+            self.track = None;
+        }
+    }
+    /// Goes on with a track; whether it is over.
+    pub fn play(&mut self, keys: &Keys) -> bool {
+        let mut done = true;
+        for (half, keys) in keys.iter().enumerate() {
+            let (key, age) = &mut self.at[half];
+            let Some(&(shape, ticks, much)) = keys.get(*key).filter(|k| k.1 > 0) else { continue };
+            done = false;
+            *age += 1;
+            let part = f32::from(*age) / f32::from(ticks);
+            // (the last tick exactly there)
+            for (k, (now, from)) in self.now[half].iter_mut().zip(&self.from[half]).enumerate() {
+                let to = if k == usize::from(shape) { much } else { 0. };
+                *now = if *age >= ticks { to } else { from + (to - from) * part };
+            }
+            if *age >= ticks {
+                (*key, *age, self.from[half]) = (*key + 1, 0, self.now[half]);
+            }
+        }
+        done
+    }
 }
 
 /// Bones above `pos` with left and right changed: those of the other side, as a mirror across `face` shows them.
@@ -339,6 +404,7 @@ impl Player {
     fn new(i: usize, team: usize, fighter: usize, pos: Vec2) -> Self {
         Self {
             pick: i,
+            mood: Mood::new(40 + 50 * i as u32),
             rest: LIFE,
             team,
             foe: i ^ 1,
@@ -1012,6 +1078,7 @@ pub struct Help {
 struct Past {
     players: Vec<Player>,
     leaving: Option<(Player, u16)>,
+    bench: [Vec<Waiting>; 2],
     help: Option<Help>,
     puffs: Vec<Puff>,
     cues: Vec<Cue>,
@@ -1073,6 +1140,8 @@ pub struct Fight {
     pub words: Option<String>,
     /// The last ticks, and what is to go on after they are seen again.
     past: VecDeque<Arc<Past>>,
+    /// Who won what it shows.
+    won: Option<usize>,
     now: Option<Arc<Past>>,
     /// The buttons of the last tick, to see new ones.
     held: u16,
@@ -1102,9 +1171,13 @@ const FLOORS: [[[u16; 5]; 2]; 2] =
 /// How long the last blow is slow.
 const SLOW: u16 = 30;
 /// When the last seconds are seen again, and when the winner poses; how many ticks are kept to be seen.
-pub const REPLAY: u16 = 72;
-pub const POSE: u16 = 92;
-const KEPT: usize = 138;
+pub const REPLAY: u16 = 90;
+pub const POSE: u16 = REPLAY + 2;
+const KEPT: usize = 268;
+/// It stays at its last picture so long.
+const HELD: usize = 38;
+/// The replay's second camera; the third is there for the last blow.
+const SECOND: usize = 75;
 /// How long an intro is, and the camera's way for who stands on the right and on the left: the disc has none.
 const INTRO: u16 = 115;
 /// What it looks at, over the floor.
@@ -1171,6 +1244,7 @@ impl Fight {
             pressed: [0; 2],
             words: None,
             past: VecDeque::new(),
+            won: None,
             now: None,
             held: 0,
             shown: None,
@@ -1417,8 +1491,12 @@ impl Fight {
             if script.of(op::SHAKE).any(|o| p.passes(o.0)) {
                 self.shake = SHAKE;
             }
+            let mood = now(op::FACE);
             let still = script.of(op::STILL).filter(|o| p.passes(o.0)).map(|o| o.1).max();
             let p = &mut self.players[i];
+            if let Some(n) = mood {
+                p.mood.start(p.lent.unwrap_or(p.fighter), n.into());
+            }
             p.still = still.unwrap_or(p.still);
             p.blow = [0, 1].map(|k| blow[k].unwrap_or(p.blow[k]));
             for (kind, n) in floor.into_iter().enumerate() {
@@ -2394,8 +2472,17 @@ impl Fight {
                 (s.turn, s.zoom, s.high) = (0.8 * far, 1. + 0.6 * far, 1.2 * far);
             }
             Phase::Replay(n) => {
-                (s.turn, s.zoom, s.high) =
-                    if usize::from(n) < self.past.len() { (0.5, 0.8, -0.5) } else { (-0.6, 1.1, 0.2) };
+                // (it stands where it is and turns after them, most of all after who won)
+                let won = self.players.iter().position(|p| Some(p.team) == self.won).unwrap_or(0);
+                let hips = |i: usize| self.players[i].bones(all)[0].1;
+                if self.camera.watch(hips(won).lerp(hips(self.players[won].foe), 0.3), ground) {
+                    return;
+                }
+                (s.turn, s.zoom, s.high) = match usize::from(n) {
+                    0..=SECOND => (0.5, 0.95, -0.4),
+                    n if n <= self.blow() => (-0.7, 0.8, -0.5),
+                    _ => (0.3, 1.1, 0.1),
+                };
             }
             Phase::Result(n) if n >= POSE => {
                 let won = self.winner();
@@ -2507,6 +2594,7 @@ impl Fight {
         Arc::new(Past {
             players: self.players.clone(),
             leaving: self.leaving.clone(),
+            bench: self.bench.clone(),
             help: self.help.clone(),
             puffs: self.puffs.clone(),
             cues: self.cues.clone(),
@@ -2517,7 +2605,13 @@ impl Fight {
     }
     fn set(&mut self, p: &Past) {
         (self.players, self.leaving, self.help) = (p.players.clone(), p.leaving.clone(), p.help.clone());
+        // (who waits now may have fought then)
+        self.bench = p.bench.clone();
         (self.puffs, self.broken, self.blows, self.shake) = (p.puffs.clone(), p.broken, p.blows.clone(), p.shake);
+    }
+    /// When the last blow comes in the replay, a moment before.
+    fn blow(&self) -> usize {
+        self.past.len().saturating_sub(usize::from(REPLAY) + 6)
     }
     /// On from what is shown.
     fn skip(&mut self, all: &[Fighter]) {
@@ -2576,9 +2670,17 @@ impl Fight {
         }
         let event = self.step(all, input);
         let heads: Vec<_> = self.players.iter().map(|p| p.bones(all)[1].1 + Vec3::Y * 0.1).collect();
+        let slow = self.slow();
         for p in &mut self.players {
             p.leaned &= p.doing != Free;
             p.look(all, heads[p.foe]);
+            if !slow {
+                // (a hit's face goes when they are free again)
+                if p.mood.track.is_none() && p.doing == Free && p.mood.now != REST {
+                    p.mood.start(p.fighter, 0);
+                }
+                p.mood.act(all, self.ticks + p.pick as u32);
+            }
         }
         self.film(all);
         if matches!(self.phase, Phase::Play | Phase::Result(..REPLAY)) && self.mode != Mode::Practice && !self.slow() {
@@ -2703,13 +2805,16 @@ impl Fight {
         let held = input.pads.iter().fold(0, |all, p| all | p & 0xf);
         let pressed = held & !std::mem::replace(&mut self.held, held) != 0;
         if let Phase::Replay(n) = self.phase {
-            let back = self.past.get(usize::from(n) % self.past.len().max(1)).cloned();
-            match back.filter(|_| usize::from(n) < 2 * self.past.len() && !(pressed && n > 15)) {
+            let at = usize::from(n);
+            let back = self.past.get(at).or(self.past.back().filter(|_| at < self.past.len() + HELD)).cloned();
+            match back.filter(|_| !(pressed && n > 15)) {
                 Some(p) => {
                     self.set(&p);
-                    self.cues = p.cues.iter().filter(|c| !matches!(c, Cue::Line(_))).copied().collect();
+                    if at < self.past.len() {
+                        self.cues = p.cues.iter().filter(|c| !matches!(c, Cue::Line(_))).copied().collect();
+                    }
                     self.phase = Phase::Replay(n + 1);
-                    if usize::from(n).is_multiple_of(self.past.len()) {
+                    if [0, SECOND, self.blow()].contains(&at) {
                         self.camera.cut();
                     }
                 }
@@ -2756,6 +2861,7 @@ impl Fight {
                 self.phase = Phase::Result(n.saturating_add(1));
                 if n == REPLAY && self.left() < 2 && self.winner().is_some() && self.past.len() > 30 {
                     self.now = Some(self.present());
+                    self.won = self.winner();
                     self.phase = Phase::Replay(0);
                     return Event::None;
                 }
@@ -2773,9 +2879,9 @@ impl Fight {
                 let alone = self.alone();
                 match (n, self.best()) {
                     (0, _) => self.cues.push(Cue::Line([line::DOUBLE, line::KO, line::TIME][left.min(2)])),
-                    (76, None) if left > 1 || self.finished() => self.cues.push(Cue::Line(line::DRAW)),
-                    (76, Some(1)) if alone && self.finished() => self.cues.push(Cue::Line(line::LOSE)),
-                    (76, Some(_)) if self.finished() => self.cues.push(Cue::Line(line::WINNER)),
+                    (POSE, None) if left > 1 || self.finished() => self.cues.push(Cue::Line(line::DRAW)),
+                    (POSE, Some(1)) if alone && self.finished() => self.cues.push(Cue::Line(line::LOSE)),
+                    (POSE, Some(_)) if self.finished() => self.cues.push(Cue::Line(line::WINNER)),
                     _ => {}
                 }
                 let won = self.winner().filter(|_| n >= POSE);

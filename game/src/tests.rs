@@ -48,6 +48,23 @@ fn commands_are_matched_back_in_time() {
     assert_eq!(ring(&[(0, 5), (F, 1), (F | P, 2)]).press(8), Some((1, F | P)));
 }
 
+#[test]
+fn a_face_goes_from_shape_to_shape() {
+    let keys = [vec![(0, 0, 0.)], vec![(3, 4, 1.), (7, 2, 0.5), (0, 0, 0.)]];
+    let mut m = fight::Mood::new(9);
+    m.start(0, 0);
+    let mut seen = vec![];
+    for _ in 0..7 {
+        m.play(&keys);
+        seen.push([0, 3, 7].map(|k| m.now[1][k]));
+    }
+    // (half of the last one is left: nothing takes it back)
+    let held = [0., 0., 0.5];
+    let to = [[0.75, 0.25, 0.], [0.5, 0.5, 0.], [0.25, 0.75, 0.], [0., 1., 0.], [0., 0.5, 0.25], held, held];
+    assert_eq!(seen, to);
+    assert_eq!(m.now[0], fight::REST[0]);
+}
+
 /// Two at every arena's walls, along them and one behind the other: the camera finds a place that sees both.
 fn close_to_walls(data: &Catalog) -> Result<()> {
     let (mut all, mut bad, mut least) = (0, vec![], f32::MAX);
@@ -308,8 +325,17 @@ fn a_match_has_its_intros_its_replay_and_its_pose() -> Result<()> {
     f.introduce(all);
     let (mut seen, mut words) = (vec![], vec![]);
     let mut heard = 0;
+    // (who speaks moves the lips, and shuts them for the fight; the pack may be from before there were any)
+    let mut lips = [0f32; 2];
     for t in 0..3000 {
         f.tick(all, &Input::default());
+        let wide = |p: &fight::Player| 1. - p.mood.now[1][0];
+        if let Phase::Intro(i, _) = f.phase {
+            lips[i] = lips[i].max(wide(&f.players[i]));
+        }
+        if t == 690 {
+            assert!(f.players.iter().all(|p| p.doing != Doing::Free || wide(p) == 0.));
+        }
         heard += f.cues.iter().filter(|c| matches!(c, Cue::Speech(..))).count();
         words.extend(f.words.clone().filter(|w| words.last() != Some(w)));
         let now = match f.phase {
@@ -332,6 +358,7 @@ fn a_match_has_its_intros_its_replay_and_its_pose() -> Result<()> {
     assert_eq!(seen, ["intro 1", "intro 0", "ready", "play", "result", "replay", "result", "ready"]);
     assert_eq!(words[..2], ["Prepare yourself, Hayabusa!", "Come!"]);
     assert!(words.len() == 3 && heard >= 3, "{words:?} {heard}");
+    assert!(all[0].mood(8).is_none() || lips.iter().all(|&l| l > 0.5), "{lips:?}");
     Ok(())
 }
 #[test]

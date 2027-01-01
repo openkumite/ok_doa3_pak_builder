@@ -102,6 +102,15 @@ impl Camera {
         (self.fov, self.set, self.alone, self.turn) = (fov.to_radians(), true, false, 0.);
     }
     /// The next one is there at once.
+    /// Turns after what is at `at` from where it stands; not if it has no place yet, or sees nothing from there.
+    pub fn watch(&mut self, at: Vec3, ground: Option<&Ground>) -> bool {
+        let (from, to) = (Vec2::new(self.eye.x, self.eye.z), Vec2::new(at.x, at.z));
+        self.set &= from.distance(to) > 1.5 && ground.is_none_or(|g| g.sees(to, from) > 0.9);
+        if self.set {
+            self.target += (at - self.target) * 0.2;
+        }
+        self.set
+    }
     pub fn cut(&mut self) {
         self.set = false;
     }

@@ -753,7 +753,7 @@ dependencies = [
 [[package]]
 name = "ok_doa3_converter"
 version = "0.1.0"
-source = "git+https://github.com/openkumite/ok_doa3_converter?branch=main#70b5b5b2dc0dfa87bf2e06a90a4bc1f33849908e"
+source = "git+https://github.com/openkumite/ok_doa3_converter?branch=main#0a7fcf8e93df7492851dccd9c184692da614e0ec"
 dependencies = [
  "anyhow",
  "ok_converter_common",

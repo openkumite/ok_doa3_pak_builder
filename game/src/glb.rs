@@ -45,6 +45,14 @@ struct Primitive {
     material: usize,
     /// 0: points.
     mode: Option<u32>,
+    #[serde(default)]
+    extras: Extras,
+}
+#[derive(Deserialize, Default)]
+struct Extras {
+    /// Vertices of the face: which, and their points of the brows and of the mouth.
+    #[serde(default)]
+    face: Vec<(usize, Option<usize>, Option<usize>)>,
 }
 #[derive(Deserialize)]
 struct Skin {
@@ -95,11 +103,15 @@ impl Info {
         self.nodes.iter().find(|n| n.skin.is_some()).map_or(&Value::Null, |n| &n.extras)
     }
 
-    /// The material of part `k` of a node's mesh, and the node's skeleton.
+    pub fn face(&self, node: usize, k: usize) -> &[(usize, Option<usize>, Option<usize>)] {
+        let mesh = self.nodes.get(node).and_then(|n| self.meshes.get(n.mesh?));
+        mesh.and_then(|m| m.primitives.get(k)).map_or(&[], |p| &p.extras.face)
+    }
     pub fn points(&self, node: usize) -> bool {
         let mesh = self.nodes.get(node).and_then(|n| self.meshes.get(n.mesh?));
         mesh.is_some_and(|m| m.primitives.iter().all(|p| p.mode == Some(0)))
     }
+    /// The material of part `k` of a node's mesh, and the node's skeleton.
     pub fn part(&self, node: usize, k: usize) -> Result<(usize, Option<usize>)> {
         let n = self.nodes.get(node).context("missing node")?;
         let mesh = n.mesh.and_then(|m| self.meshes.get(m)).context("node without a mesh")?;

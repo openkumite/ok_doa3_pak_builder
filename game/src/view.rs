@@ -5,7 +5,7 @@ use crate::{
     Arena, Catalog, Page, Session,
     cloth::Garments,
     data::Bones,
-    fight::{Fx, PUFFS, Phase, Puff, SHAKE},
+    fight::{Fx, PUFFS, Phase, Puff, REST, SHAKE, Shapes},
     glb::{Extra, Info},
     ground::Post,
     read,
@@ -22,6 +22,7 @@ use ok_doa3_converter::{
     character::{BONE_NAMES, NBONES},
     xpr::finer,
 };
+use serde::Deserialize;
 
 const PER_SLOT: u32 = 4096;
 /// How far after a mesh is the one of the same thing seen through, for what stands before a fighter.
@@ -449,6 +450,13 @@ fn slim(vertices: &[Vec3], ix: &[u32], band: [f32; 2]) -> Option<(Vec2, f32)> {
     (low.x <= high.x && size.max_element() < 2.4).then(|| ((low + high) * 0.5, size.max_element() * 0.5))
 }
 
+/// Shapes of half a face: which one each number of the tracks means, and how far each moves the points, in 1/32767 m.
+#[derive(Deserialize, Default)]
+struct Shape {
+    slots: Vec<Option<usize>>,
+    shapes: Vec<Vec<[i16; 3]>>,
+}
+
 /// A picture: its size and texels.
 pub type Picture = ([u32; 2], Vec<u8>);
 
@@ -474,6 +482,10 @@ pub struct Model {
     /// far from their place they are.
     sets: Vec<Vec<usize>>,
     flying: Vec<Option<(u32, Vec3)>>,
+    /// What its face can do, the vertices of it with their points and places at rest, and what it shows.
+    shapes: [Shape; 2],
+    face: Vec<(usize, [Option<usize>; 2], Vec3)>,
+    mood: Shapes,
     /// The nodes of the 17 bones, and of all nodes the parents before their children.
     bones: Vec<usize>,
     order: Vec<usize>,
@@ -585,6 +597,9 @@ impl Model {
             broken: 0,
             sets: vec![],
             flying: vec![],
+            shapes: Default::default(),
+            face: vec![],
+            mood: REST,
             bones: vec![],
             order: vec![],
         };
@@ -603,6 +618,10 @@ impl Model {
                 this.bones.push(at.with_context(|| format!("{file} has no {name}"))?);
             }
             let joints = this.skins.first().with_context(|| format!("{file} has no skeleton"))?;
+            let faces = &info.garments()["faces"];
+            if !faces.is_null() {
+                this.shapes = Deserialize::deserialize(faces).with_context(|| format!("{file}: its face"))?;
+            }
             this.garments = Garments::new(info.garments(), joints.iter().map(|j| m.nodes[j.0].t).collect())?;
             // these hang from their ring alone; the file blends the two bones for viewers that cannot move the rings
             for v in m.vertices.iter_mut().filter(|v| v.joints[2] as usize != 0) {
@@ -765,6 +784,10 @@ impl Model {
             let ix = m.indices.get(start..start + p.count as usize).context("bad triangle list")?;
             let lo = *ix.iter().min().context("empty part")? as usize;
             let hi = *ix.iter().max().context("empty part")? as usize;
+            for &(i, brows, mouth) in info.face(node, k) {
+                let at = m.vertices.get(lo + i).context("a face without its vertex")?.pos.into();
+                this.face.push((lo + i, [brows, mouth], at));
+            }
             if floor.is_some() && !moves && !faded {
                 let leaves: Vec<_> =
                     ix.as_chunks::<3>().0.iter().map(|t| t.map(|i| Vec3::from(m.vertices[i as usize].pos))).collect();
@@ -956,6 +979,24 @@ impl Model {
             if p.surface == Surface::Translucent { &mut clear } else { &mut s.meshes }.push(p.id);
         }
         Ok(clear)
+    }
+
+    /// Makes a face: every shape moves the points by as much as there is of it.
+    pub fn express(&mut self, mood: &Shapes) {
+        if self.mood == *mood {
+            return;
+        }
+        self.mood = *mood;
+        for (v, points, rest) in &self.face {
+            let mut at = *rest;
+            for ((half, point), much) in self.shapes.iter().zip(points).zip(mood) {
+                for (slot, much) in half.slots.iter().zip(much).filter(|s| *s.1 != 0.) {
+                    let by = slot.and_then(|k| half.shapes.get(k)?.get((*point)?));
+                    at += by.map_or(Vec3::ZERO, |d| Vec3::from(d.map(f32::from)) * (much / 32767.));
+                }
+            }
+            self.data.vertices[*v].pos = at.into();
+        }
     }
 
     fn act(&mut self, s: &mut Scene, bones: &Bones, floor: f32) -> Result<()> {
@@ -1362,7 +1403,9 @@ impl View {
             let helps = f.help.iter().map(|h| &h.player);
             for p in f.players.iter().filter(|p| !p.gone && f.seen(p)).chain(leaving).chain(helps) {
                 let bones = p.seen(&data.fighters);
-                self.model(p.pick % 4 + 1, data.model(g.picks[p.pick]), None)?.act(&mut s, &bones, p.floor)?;
+                let model = self.model(p.pick % 4 + 1, data.model(g.picks[p.pick]), None)?;
+                model.express(&p.mood.now);
+                model.act(&mut s, &bones, p.floor)?;
                 let at = Vec3::new(p.pos.x, p.floor, p.pos.y);
                 (low, high) = (low.min(at), high.max(at));
             }
@@ -1375,7 +1418,9 @@ impl View {
             s.target = (stand + Vec3::Y * 0.85).into();
             points = [stand.into(); 2];
             let bones = f.bones(&f.skeleton, motion, frame, here, stand.y, Vec2::Y);
-            self.model(1, data.model(g.picks[0]), None)?.act(&mut s, &bones, stand.y)?;
+            let model = self.model(1, data.model(g.picks[0]), None)?;
+            model.express(&REST);
+            model.act(&mut s, &bones, stand.y)?;
         } else if let Page::Select(side) = g.page {
             // a portrait in each of the boxes (`ui::BOXES`): from so far that both look the same way
             const FAR: f32 = 6.;
@@ -1414,7 +1459,9 @@ impl View {
                 bones.iter_mut().for_each(|b| b.1 += by);
                 // (nobody reaches into the other's box: the edge is under the page between them)
                 let between = if i % 2 == 0 { [f32::MIN, 0.] } else { [0., f32::MAX] };
-                self.model_soon(i % 4 + 1, file, None, None, 1)?.act_between(&mut s, &bones, by.y, between)?;
+                let model = self.model_soon(i % 4 + 1, file, None, None, 1)?;
+                model.express(&REST);
+                model.act_between(&mut s, &bones, by.y, between)?;
             }
         } else {
             let t = g.age as f32 * 0.003;
